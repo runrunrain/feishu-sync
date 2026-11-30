@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { writeRawCatalog } from '../src/kb/raw-mcp-catalog.js';
+import { writeRawCatalog, writeRawCatalogAsync } from '../src/kb/raw-mcp-catalog.js';
 import { RawQueryService } from '../src/kb/raw-query-service.js';
 import { KbQueryService } from '../src/kb/search/kb-query-service.js';
 import { registerKbTools } from '../src/mcp/kb-mcp-tools.js';
@@ -163,4 +163,37 @@ it('combined search preserves both sources and independent pagination', async ()
     expect(next.standard.results[0].path).not.toBe(first.standard.results[0].path);
     expect(next.raw.results[0].objToken).not.toBe(first.raw.results[0].objToken);
   } finally { await client.close(); }
+});
+
+it('writeRawCatalogAsync matches sync fencing and skips disk rewrite when catalog content is unchanged', async () => {
+  add('safe.md', '内容');
+  fs.writeFileSync(path.join(root, 'secret.md'), 'secret');
+  const csv = path.join(raw, '数据.csv');
+  fs.writeFileSync(csv, 'k,v\na,1');
+  const symlink = path.join(raw, 'escape.md');
+  fs.symlinkSync(path.join(root, 'secret.md'), symlink);
+  const input = [
+    ...records,
+    { ...records[0], objToken: 'bad-traversal', localRelPath: '../secret.md' },
+    { ...records[0], objToken: 'bad-symlink', localRelPath: 'escape.md' },
+  ];
+  await writeRawCatalogAsync(catalog, raw, input, () => [csv, path.join(root, 'secret.md')]);
+  const asyncCatalog = JSON.parse(fs.readFileSync(catalog, 'utf8'));
+  expect(asyncCatalog.entries).toHaveLength(1);
+  expect(asyncCatalog.entries[0]).toMatchObject({ objToken: 't0', relPath: 'safe.md', attachments: ['数据.csv'] });
+
+  const firstStat = fs.statSync(catalog);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  await writeRawCatalogAsync(catalog, raw, input, () => [csv, path.join(root, 'secret.md')]);
+  const secondStat = fs.statSync(catalog);
+  expect(secondStat.mtimeMs).toBe(firstStat.mtimeMs);
+  expect(JSON.parse(fs.readFileSync(catalog, 'utf8')).updatedAt).toBe(asyncCatalog.updatedAt);
+
+  add('new.md', '新内容');
+  await writeRawCatalogAsync(catalog, raw, records, () => []);
+  expect(JSON.parse(fs.readFileSync(catalog, 'utf8')).entries).toHaveLength(2);
+
+  fs.unlinkSync(catalog);
+  await writeRawCatalogAsync(catalog, raw, records, () => []);
+  expect(fs.existsSync(catalog)).toBe(true);
 });

@@ -7,7 +7,7 @@ import { RawQueryService } from '../kb/raw-query-service.js';
 import { createHttpGateway } from '../kb-lan/http-gateway.js';
 import { validateLanConfig, DEFAULT_CIDRS } from '../kb-lan/network.js';
 import path from 'node:path';
-import { canRunLocalMcp, readLocalMcpConfig } from '../kb/local-mcp-policy.js';
+import { canRunLocalMcp, readLocalMcpConfig, startLocalMcpPolicyMonitor } from '../kb/local-mcp-policy.js';
 
 const emit = (message: Record<string, unknown>) => process.stdout.write(JSON.stringify(message) + '\n');
 
@@ -56,15 +56,18 @@ async function main(): Promise<void> {
     if (closing) return;
     closing = true;
     clearInterval(heartbeat);
-    clearInterval(localPolicyTimer);
+    stopLocalPolicyMonitor?.();
     void gateway.close().then(() => process.exit(0));
   };
-  const localPolicyTimer = localDataRoot ? setInterval(async () => {
-    const configuredRoot = readLocalMcpConfig(localDataRoot).standardKb?.outputRoot;
-    if ((typeof configuredRoot === 'string' && path.resolve(configuredRoot) !== path.resolve(root))
-      || !await canRunLocalMcp(localDataRoot)) close();
-  }, 1000) : undefined;
-  localPolicyTimer?.unref();
+  const stopLocalPolicyMonitor = localDataRoot ? startLocalMcpPolicyMonitor({
+    dataRoot: localDataRoot,
+    intervalMs: 1000,
+    shouldStop: () => {
+      const configuredRoot = readLocalMcpConfig(localDataRoot).standardKb?.outputRoot;
+      return typeof configuredRoot === 'string' && path.resolve(configuredRoot) !== path.resolve(root);
+    },
+    onDeny: close,
+  }) : undefined;
   process.on('SIGTERM', close); process.on('SIGINT', close);
 }
 void main().catch((error: NodeJS.ErrnoException) => {

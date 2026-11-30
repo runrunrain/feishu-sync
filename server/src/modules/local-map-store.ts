@@ -10,7 +10,7 @@
  * Uses better-sqlite3 synchronous API with prepared statements for performance.
  */
 
-import { createLocalPathInspector } from './local-path-state.js';
+import { createLocalPathInspector, createLocalPathInspectorAsync } from './local-path-state.js';
 import Database from 'better-sqlite3';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -1456,6 +1456,45 @@ export class LocalMapStore {
     const empty = { scanned: 0, pruned: 0, prunedTokens: [] as string[], prunedSheets: 0, prunedDirectories: 0 };
     // 根不存在/不可读不能解释为整库删除（例如移动硬盘未挂载）。
     try { if (!rootDir || !fs.statSync(rootDir).isDirectory()) return empty; fs.readdirSync(rootDir); } catch { return empty; }
+    const { rows, dirs } = this.loadPruneCandidates();
+    const inspect = createLocalPathInspector(rootDir);
+    const tokens = rows.filter((row) => {
+      if (!this.isPruneEligibleRow(row)) return false;
+      const target = path.isAbsolute(row.local_md_path) ? row.local_md_path : row.local_rel_path || row.local_md_path;
+      const state = inspect(target);
+      // 旧库根下的绝对路径记录不能随切换库根被误删。
+      if (path.isAbsolute(row.local_md_path) && state === 'unsafe') return false;
+      return state === 'missing';
+    }).map((row) => row.obj_token);
+    const missingDirs = dirs.filter((dir) => inspect(dir.localPath, 'directory') === 'missing');
+    return this.applyPruneMissingLocalDocs(rows.length, tokens, missingDirs);
+  }
+
+  /** 异步巡检磁盘路径，避免每 10 秒后台目录核查阻塞事件循环。 */
+  async pruneMissingLocalDocsAsync(rootDir: string): Promise<{ scanned: number; pruned: number; prunedTokens: string[]; prunedSheets: number; prunedDirectories: number }> {
+    const empty = { scanned: 0, pruned: 0, prunedTokens: [] as string[], prunedSheets: 0, prunedDirectories: 0 };
+    try {
+      if (!rootDir || !(await fs.promises.stat(rootDir)).isDirectory()) return empty;
+      await fs.promises.readdir(rootDir);
+    } catch { return empty; }
+    const { rows, dirs } = this.loadPruneCandidates();
+    const inspect = await createLocalPathInspectorAsync(rootDir);
+    const tokens: string[] = [];
+    for (const row of rows) {
+      if (!this.isPruneEligibleRow(row)) continue;
+      const target = path.isAbsolute(row.local_md_path) ? row.local_md_path : row.local_rel_path || row.local_md_path;
+      const state = await inspect(target);
+      if (path.isAbsolute(row.local_md_path) && state === 'unsafe') continue;
+      if (state === 'missing') tokens.push(row.obj_token);
+    }
+    const missingDirs: ReturnType<LocalMapStore['getAllLocalDirs']> = [];
+    for (const dir of dirs) {
+      if ((await inspect(dir.localPath, 'directory')) === 'missing') missingDirs.push(dir);
+    }
+    return this.applyPruneMissingLocalDocs(rows.length, tokens, missingDirs);
+  }
+
+  private loadPruneCandidates() {
     const rows = this.db.prepare(`SELECT obj_token, local_rel_path, local_md_path, status, sync_state,
       synced_obj_edit_time, last_synced_at FROM documents WHERE cloud_deleted = 0
       AND (COALESCE(local_rel_path, '') != '' OR COALESCE(local_md_path, '') != '')`).all() as Array<{
@@ -1463,16 +1502,31 @@ export class LocalMapStore {
         sync_state: string; synced_obj_edit_time: number | null; last_synced_at: string;
       }>;
     const dirs = this.getAllLocalDirs();
-    const inspect = createLocalPathInspector(rootDir);
-    const tokens = rows.filter((row) => {
-      const successful = row.status === 'synced' || row.sync_state === 'synced' || row.synced_obj_edit_time != null
-        || (Number.isFinite(Date.parse(row.last_synced_at)) && Date.parse(row.last_synced_at) > 0);
-      if (!successful) return false; // 尚未落盘的云端待同步项保留。
-      // 旧库根下的绝对路径记录不能随切换库根被误删。
-      if (path.isAbsolute(row.local_md_path) && inspect(row.local_md_path) === 'unsafe') return false;
-      return inspect(path.isAbsolute(row.local_md_path) ? row.local_md_path : row.local_rel_path || row.local_md_path) === 'missing';
-    }).map((row) => row.obj_token);
-    const missingDirs = dirs.filter((dir) => inspect(dir.localPath, 'directory') === 'missing');
+    return { rows, dirs };
+  }
+
+  private isPruneEligibleRow(row: { status: string; sync_state: string; synced_obj_edit_time: number | null; last_synced_at: string }): boolean {
+    return row.status === 'synced' || row.sync_state === 'synced' || row.synced_obj_edit_time != null
+      || (Number.isFinite(Date.parse(row.last_synced_at)) && Date.parse(row.last_synced_at) > 0);
+  }
+
+  private hasOrphanPruneRows(): boolean {
+    return Boolean(
+      this.getStatement('SELECT 1 FROM sheet_sheets WHERE NOT EXISTS (SELECT 1 FROM documents WHERE obj_token = sheet_obj_token) LIMIT 1').get()
+      || this.getStatement('SELECT 1 FROM source_references WHERE NOT EXISTS (SELECT 1 FROM documents WHERE obj_token = src_obj_token) LIMIT 1').get()
+      || this.getStatement('SELECT 1 FROM source_comments WHERE NOT EXISTS (SELECT 1 FROM documents WHERE obj_token = src_obj_token) LIMIT 1').get()
+      || this.getStatement('SELECT 1 FROM source_comment_meta WHERE NOT EXISTS (SELECT 1 FROM documents WHERE obj_token = src_obj_token) LIMIT 1').get(),
+    );
+  }
+
+  private applyPruneMissingLocalDocs(
+    scanned: number,
+    tokens: string[],
+    missingDirs: ReturnType<LocalMapStore['getAllLocalDirs']>,
+  ): { scanned: number; pruned: number; prunedTokens: string[]; prunedSheets: number; prunedDirectories: number } {
+    if (tokens.length === 0 && missingDirs.length === 0 && !this.hasOrphanPruneRows()) {
+      return { scanned, pruned: 0, prunedTokens: [], prunedSheets: 0, prunedDirectories: 0 };
+    }
     return this.db.transaction(() => {
       const removeSheets = this.getStatement('DELETE FROM sheet_sheets WHERE sheet_obj_token = ?');
       const removeDoc = this.getStatement('DELETE FROM documents WHERE obj_token = ?');
@@ -1497,7 +1551,7 @@ export class LocalMapStore {
       this.db.prepare('DELETE FROM source_comment_meta WHERE NOT EXISTS (SELECT 1 FROM documents WHERE obj_token = src_obj_token)').run();
       const removeDir = this.getStatement('DELETE FROM localDirs WHERE local_path = ?');
       for (const dir of missingDirs) removeDir.run(dir.localPath);
-      return { scanned: rows.length, pruned: tokens.length, prunedTokens: tokens, prunedSheets, prunedDirectories: missingDirs.length };
+      return { scanned, pruned: tokens.length, prunedTokens: tokens, prunedSheets, prunedDirectories: missingDirs.length };
     })();
   }
 

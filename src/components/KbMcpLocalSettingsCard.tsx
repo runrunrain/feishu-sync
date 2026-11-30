@@ -98,7 +98,7 @@ export function KbMcpLocalSettingsCard() {
           {selected.message ? <p role="note" className="text-seal">{selected.message}</p> : null}
           {info && !info.available ? <p role="note" className="text-seal">本机 MCP 尚未开始监听，请稍后刷新。</p> : null}
         </div> : null}
-        <p>{target === 'agents' ? '通过本机桥接连接知识库。HTTP 会话过期后自动重连并重试一次。' : usesWslBridge ? '通过 Windows 桥接复用本机 HTTP。需启用 WSL 互操作与 Windows PATH。' : '已有受管理的配置会迁移到本机 HTTP。'}迁移或安装后，请重新启动对应客户端。</p>
+        <p>{target === 'agents' || target === 'codex' ? '通过本机桥接连接知识库。HTTP 会话过期后自动重连并重试一次。' : usesWslBridge ? '通过 Windows 桥接复用本机 HTTP。需启用 WSL 互操作与 Windows PATH。' : '已有受管理的配置会迁移到本机 HTTP。'}迁移或安装后，请重新启动对应客户端。</p>
         {feedback ? <p role={feedback.error ? 'alert' : 'status'} className={feedback.error ? 'text-seal-2' : 'text-jade'}>{feedback.text}</p> : null}
         {!usesWslBridge && info?.snippet ? <details className="border-t border-line/60 pt-3">
           <summary className="cursor-pointer font-medium text-ink">手动配置</summary>

@@ -16,3 +16,17 @@ export function reconcileLocalIndex(store: LocalMapStore, root: string, refresh?
   }
   return result;
 }
+
+/** 异步版本，避免后台定时对账在磁盘巡检期间阻塞事件循环。 */
+export async function reconcileLocalIndexAsync(store: LocalMapStore, root: string, refresh?: () => unknown) {
+  if (!root) return;
+  const result = typeof store.pruneMissingLocalDocsAsync === 'function'
+    ? await store.pruneMissingLocalDocsAsync(root)
+    : typeof store.pruneMissingLocalDocs === 'function'
+      ? store.pruneMissingLocalDocs(root)
+      : undefined;
+  if (result && (result.pruned || result.prunedSheets || result.prunedDirectories)) {
+    try { refresh?.(); } catch (error) { console.warn('[local-index] snapshot refresh failed:', error); }
+  }
+  return result;
+}

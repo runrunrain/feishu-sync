@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { contentRoutes } from '../src/routes/content.js';
-import { recoverLocalDocument } from '../src/modules/recover-local-document.js';
+import { LocalMapStore } from '../src/modules/local-map-store.js';
+import { recoverLocalDocument, recoverLocalDocumentAsync } from '../src/modules/recover-local-document.js';
 import { IndexScanner } from '../src/modules/index-scanner.js';
 import { projectKnowledgeDocuments, recoveredSourceCsvPaths } from '../src/kb/local-source-projection.js';
 import { RawSourceSnapshot } from '../src/kb/raw-source-snapshot.js';
@@ -100,4 +101,44 @@ it('已同步表格缺失子表索引时也冻结同名 CSV 附件', () => {
   expect(snapshot.readVerified(root, 'object-a').attachments[0]?.content).toContain('速度,10');
   fs.writeFileSync(csv, '字段,值\n速度,20');
   expect(() => snapshot.readVerified(root, 'object-a')).toThrow(/构建期间被修改/);
+});
+
+it('recoverLocalDocumentAsync 与 pruneMissingLocalDocsAsync 与同步路径行为一致并正确失效缓存', async () => {
+  const root = fixture();
+  const file = path.join(root, '异步恢复.md');
+  fs.writeFileSync(file, header('async-doc-1'));
+  const target = { objToken: 'async-doc-1', wikiNodeToken: 'wiki-a', localMdPath: '', lastSyncErrorCode: 'permission_denied' };
+  expect(await recoverLocalDocumentAsync(root, target)).toBe(file);
+
+  // Modify file metadata and ensure cache does not return stale mismatched identity.
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  fs.writeFileSync(file, header('other-doc-1'));
+  expect(await recoverLocalDocumentAsync(root, target)).toBeNull();
+
+  const store = new LocalMapStore(path.join(root, 'test.db'));
+  store.initialize();
+  try {
+    const present = path.join(root, '保留.md');
+    fs.writeFileSync(present, header('present-token'));
+    store.upsertDocument({
+      objToken: 'present-token', objType: 'docx', title: '保留', wikiNodeToken: null,
+      localRelPath: '保留.md', localMdPath: present, lastSyncedModifyTime: '', lastSyncedAt: '2026-11-01T00:00:00Z', status: 'synced',
+    });
+    store.upsertDocument({
+      objToken: 'missing-token', objType: 'sheet', title: '缺失', wikiNodeToken: null,
+      localRelPath: '缺失.md', localMdPath: path.join(root, '缺失.md'), lastSyncedModifyTime: '', lastSyncedAt: '2026-11-01T00:00:00Z', status: 'synced',
+    });
+    store.upsertSheetSheet({
+      sheetObjToken: 'missing-token', sheetId: 's1', sheetTitle: 'Sheet1', localCsvPath: '缺失.csv-data/s1.csv',
+    });
+    store.replaceSourceReferences('missing-token', [{ targetToken: 'present-token', targetType: 'docx', origin: 'body', kind: 'link', occurrences: 1 }]);
+
+    const pruned = await store.pruneMissingLocalDocsAsync(root);
+    expect(pruned).toMatchObject({ scanned: 2, pruned: 1, prunedTokens: ['missing-token'], prunedSheets: 1 });
+    expect(store.getDocumentByObjToken('present-token')).toBeTruthy();
+    expect(store.getDocumentByObjToken('missing-token')).toBeNull();
+    expect(store.listSourceReferencesByTarget(['present-token'])).toEqual([]);
+  } finally {
+    store.close();
+  }
 });

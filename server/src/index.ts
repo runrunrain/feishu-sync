@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { resolveDataRoot } from './modules/data-root.js';
 import type { Server as HttpServer } from 'node:http';
 
-import { filterDeletedLocalDocuments, reconcileLocalIndex } from './modules/local-index-reconcile.js';
+import { filterDeletedLocalDocuments, reconcileLocalIndex, reconcileLocalIndexAsync } from './modules/local-index-reconcile.js';
 import { SnapshotService } from './modules/snapshot-service.js';
 import { ConfigManager } from './modules/config-manager.js';
 import { LarkCliClient } from './modules/lark-cli-client.js';
@@ -39,7 +39,7 @@ import { createWslMcpSupport } from './kb/wsl-mcp-install.js';
 import { kbMcpInfo } from './kb/mcp-info.js';
 import { createDesktopMcpPresence, KB_MCP_INSTANCE_HEADER } from './kb/local-mcp-policy.js';
 import { LocalMcpService } from './kb/local-mcp-service.js';
-import { rawCatalogPath, writeRawCatalog } from './kb/raw-mcp-catalog.js';
+import { rawCatalogPath, writeRawCatalog, writeRawCatalogAsync } from './kb/raw-mcp-catalog.js';
 import { cliAdminRoutes } from './routes/cli-admin.js';
 import { CliLocalInstaller } from './cli/local-install.js';
 import { healthRoutes } from './routes/health.js';
@@ -74,12 +74,21 @@ import { ApprovalService } from './agent/approvals/approval-service.js';
 import { createOpsToolFamily } from './agent/tools/app-command-family.js';
 import { KbBuildService, type KbShutdownReport } from './kb/kb-build-service.js';
 import { BuildRuntimeHost } from './kb/build-runtime-host.js';
-import { projectKnowledgeDocuments, recoveredSourceCsvPaths, recoverPublishedSource, recoverUnindexedPublishedSources } from './kb/local-source-projection.js';
+import {
+  projectKnowledgeDocuments,
+  projectKnowledgeDocumentsAsync,
+  recoveredSourceCsvPaths,
+  recoveredSourceCsvPathsAsync,
+  recoverPublishedSource,
+  recoverUnindexedPublishedSources,
+  recoverUnindexedPublishedSourcesAsync,
+} from './kb/local-source-projection.js';
+import { createLocalPathInspectorAsync } from './modules/local-path-state.js';
 import { StandardKbStore } from './kb/standard-kb-store.js';
 import { piExtensionPath, readAgentPromptAssets, readAgentPromptFile } from './agent/agent-assets.js';
 import { RuntimeInstaller } from './agent/runtime-installer.js';
 import { publishWindowsPi } from './agent/windows-pi-launcher.js';
-import { checkRootOverlap, type WorkspaceRootGuards } from './agent/path-guard.js';
+import { checkRootOverlap, resolveRootRealAsync, type WorkspaceRootGuards } from './agent/path-guard.js';
 import { collectResolvedRuntimeProtectedRoots, collectStaticProtectedRoots } from './agent/protected-roots.js';
 import { getEnabledWatchedRootUrls, type LarkCliConfig } from './types/index.js';
 
@@ -275,6 +284,16 @@ export async function buildServer(options: CreateServerOptions = {}) {
     const deleted = new Set(localMapStore.listLocalSourceDeletions(root).map(doc => doc.objToken));
     for (const doc of indexed) if (doc.pendingReason === 'local_deleted') deleted.add(doc.objToken);
     return recoverUnindexedPublishedSources(root, projectKnowledgeDocuments(root, live), publishedSources(), deleted);
+  };
+  const knowledgeDocumentsAsync = async () => {
+    const root = configManager.getConfig()?.knowledgeBaseRoot ?? '';
+    await reconcileLocalIndexAsync(localMapStore, root, () => new SnapshotService(localMapStore, configManager, { larkCliClient, config: configManager.getConfig() }).generate());
+    const indexed = localMapStore.getAllDocuments();
+    const live = filterDeletedLocalDocuments(localMapStore, root, indexed);
+    const deleted = new Set(localMapStore.listLocalSourceDeletions(root).map(doc => doc.objToken));
+    for (const doc of indexed) if (doc.pendingReason === 'local_deleted') deleted.add(doc.objToken);
+    const projected = await projectKnowledgeDocumentsAsync(root, live);
+    return recoverUnindexedPublishedSourcesAsync(root, projected, publishedSources(), deleted);
   };
   const sheetCsvPaths = (objToken: string): string[] => {
     const mapped = localMapStore.getSheetSheets(objToken)
@@ -790,6 +809,47 @@ export async function buildServer(options: CreateServerOptions = {}) {
       throw error;
     }
   };
+  (app as any).__refreshRawMcpCatalogAsync = async (shouldAbort?: () => boolean) => {
+    const root = configManager.getConfig()?.knowledgeBaseRoot ?? '';
+    try {
+      const docs = root ? await knowledgeDocumentsAsync() : [];
+      if (shouldAbort?.()) return;
+      let rootReal: string | undefined;
+      let inspect: Awaited<ReturnType<typeof createLocalPathInspectorAsync>> | undefined;
+      if (root) {
+        try {
+          rootReal = await resolveRootRealAsync(root);
+          inspect = await createLocalPathInspectorAsync(root);
+        } catch {
+          rootReal = undefined;
+          inspect = undefined;
+        }
+      }
+      const csvForDoc = async (objToken: string, doc: (typeof docs)[number]) => {
+        const mapped = localMapStore.getSheetSheets(objToken)
+          .map((sheet) => sheet.local_csv_path)
+          .filter((csvPath) => typeof csvPath === 'string' && csvPath.length > 0);
+        if (doc.objType !== 'sheet' && doc.objType !== 'bitable') return mapped;
+        return recoveredSourceCsvPathsAsync(root, doc, mapped, { rootReal, inspect });
+      };
+      await writeRawCatalogAsync(
+        rawCatalogPath(agentDataRoot),
+        root,
+        docs,
+        csvForDoc,
+        (doc) => ({
+          out: localMapStore.listSourceReferencesBySrc(doc.objToken),
+          in: localMapStore.listSourceReferencesByTarget([doc.objToken, doc.wikiNodeToken ?? ''].filter(Boolean)),
+        }),
+        { shouldAbort },
+      );
+    } catch (error) {
+      if (shouldAbort?.()) return;
+      // A root switch or failed projection must not continue exposing the former allowlist.
+      await writeRawCatalogAsync(rawCatalogPath(agentDataRoot), root, [], () => []);
+      throw error;
+    }
+  };
   return app;
 }
 
@@ -874,12 +934,28 @@ export async function startServer(options: CreateServerOptions & {
   } catch {
     console.warn('[server] Local MCP initialization failed');
   }
-  const rawCatalogTimer = setInterval(refreshRawCatalog, 10_000);
-  rawCatalogTimer.unref();
+  let closed = false;
+  let rawCatalogTimer: ReturnType<typeof setTimeout> | undefined;
+  let rawCatalogInFlight: Promise<void> | undefined;
+  const scheduleRawCatalogRefresh = () => {
+    if (closed) return;
+    rawCatalogTimer = setTimeout(() => {
+      rawCatalogTimer = undefined;
+      if (closed) return;
+      const run = Promise.resolve((app as any).__refreshRawMcpCatalogAsync?.(() => closed))
+        .catch(() => { if (!closed) console.warn('[server] raw MCP catalog refresh failed'); })
+        .finally(() => {
+          if (rawCatalogInFlight === run) rawCatalogInFlight = undefined;
+          scheduleRawCatalogRefresh();
+        });
+      rawCatalogInFlight = run;
+    }, 10_000);
+    rawCatalogTimer.unref();
+  };
+  scheduleRawCatalogRefresh();
   void kbLanGateway.start().catch(() => console.warn('[server] LAN MCP gateway startup failed'));
   void ((app as any).__kbWebShares as WebShareService).resume().catch(() => console.warn('[server] Web sharing startup failed'));
 
-  let closed = false;
   const close = async () => {
     if (closed) return;
     closed = true;
@@ -890,7 +966,11 @@ export async function startServer(options: CreateServerOptions & {
     }
     const closeLocalMcp = ((app as any).__closeLocalMcp?.() as Promise<void> | undefined)
       ?.catch(() => console.warn('[server] Local MCP shutdown failed'));
-    clearInterval(rawCatalogTimer);
+    if (rawCatalogTimer) {
+      clearTimeout(rawCatalogTimer);
+      rawCatalogTimer = undefined;
+    }
+    await rawCatalogInFlight;
     // S12/F10：服务级关闭统一链（取消知识构建并等 OS 级收口 → 批准/轮询器
     // → agent 池 → LAN 网关）；HTTP 随后关闭，CLI 端点最后撤销。
     const shutdownReport = await shutdownServices(app);

@@ -85,6 +85,14 @@ function realpathOrNull(target: string): string | null {
   }
 }
 
+async function realpathAsyncOrNull(target: string): Promise<string | null> {
+  try {
+    return await fs.promises.realpath(target);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * containment 判定：candidate 是否等于 root 或位于 root 之内。
  * POSIX（含 macOS）精确比较 —— 不做大小写折叠；macOS 大小写敏感卷上
@@ -119,6 +127,60 @@ export function resolveRootReal(root: string): string {
   return real;
 }
 
+/** resolveRootReal 的异步版本，供定时后台扫描使用。 */
+export async function resolveRootRealAsync(root: string): Promise<string> {
+  const stat = await fs.promises.lstat(root).catch(() => null);
+  if (!stat) {
+    throw new PathGuardError('root_missing', `根目录不存在: ${root}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new PathGuardError('root_invalid', `根路径不是目录: ${root}`);
+  }
+  const real = await realpathAsyncOrNull(root);
+  if (!real) {
+    throw new PathGuardError('root_invalid', `根目录 realpath 解析失败: ${root}`);
+  }
+  return real;
+}
+
+/** 已解析 rootReal 后的快速只读裁决（避免循环内重复 realpath(root)）。 */
+export function resolveInsideReal(rootReal: string, relPath: unknown, intent: 'read'): string {
+  void intent;
+  const segments = parseRelativeSegments(relPath);
+  const joined = path.join(rootReal, ...segments);
+  const targetReal = realpathOrNull(joined);
+  if (!targetReal) {
+    throw new PathGuardError('not_found', `文件不存在: ${segments.join('/')}`);
+  }
+  if (!isPathInside(rootReal, targetReal)) {
+    throw new PathGuardError('path_escape', `路径越出根目录: ${segments.join('/')}`);
+  }
+  const lstat = fs.lstatSync(targetReal, { throwIfNoEntry: false });
+  if (!lstat) {
+    throw new PathGuardError('not_found', `文件不存在: ${segments.join('/')}`);
+  }
+  return targetReal;
+}
+
+/** resolveInsideReal 的异步只读版本。 */
+export async function resolveInsideRealAsync(rootReal: string, relPath: unknown, intent: 'read'): Promise<string> {
+  void intent;
+  const segments = parseRelativeSegments(relPath);
+  const joined = path.join(rootReal, ...segments);
+  const targetReal = await realpathAsyncOrNull(joined);
+  if (!targetReal) {
+    throw new PathGuardError('not_found', `文件不存在: ${segments.join('/')}`);
+  }
+  if (!isPathInside(rootReal, targetReal)) {
+    throw new PathGuardError('path_escape', `路径越出根目录: ${segments.join('/')}`);
+  }
+  const lstat = await fs.promises.lstat(targetReal).catch(() => null);
+  if (!lstat) {
+    throw new PathGuardError('not_found', `文件不存在: ${segments.join('/')}`);
+  }
+  return targetReal;
+}
+
 /**
  * 在 root 内解析 relPath 并按 intent 裁决。
  * 返回绝对路径（针对 read 返回 realpath 后的目标；write 返回规范 join
@@ -129,26 +191,12 @@ export function resolveInside(
   relPath: unknown,
   intent: PathGuardIntent,
 ): string {
+  if (intent === 'read') {
+    return resolveInsideReal(resolveRootReal(root), relPath, 'read');
+  }
   const segments = parseRelativeSegments(relPath);
   const rootReal = resolveRootReal(root);
   const joined = path.join(rootReal, ...segments);
-
-  if (intent === 'read') {
-    const targetReal = realpathOrNull(joined);
-    if (!targetReal) {
-      throw new PathGuardError('not_found', `文件不存在: ${segments.join('/')}`);
-    }
-    if (!isPathInside(rootReal, targetReal)) {
-      throw new PathGuardError('path_escape', `路径越出根目录: ${segments.join('/')}`);
-    }
-    const lstat = fs.lstatSync(targetReal, { throwIfNoEntry: false });
-    if (!lstat) {
-      throw new PathGuardError('not_found', `文件不存在: ${segments.join('/')}`);
-    }
-    // 符号链接最终段必须落在 root 内（realpath 已保证）；目录可读但
-    // 调用方按需区分 —— 这里只做存在性与围栏判定。
-    return targetReal;
-  }
 
   if (intent === 'mkdir') {
     // 逐级创建，每级创建后 realpath 复核

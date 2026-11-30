@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { parse as parseToml } from 'smol-toml';
 import { Hono } from 'hono';
 import { McpClientInstaller } from '../src/kb/mcp-client-installer.js';
@@ -88,12 +89,13 @@ describe('用户级 MCP 安装与清理', () => {
 
   it('WSL 一键安装保留共用文件中的 Windows 和内网配置，迁移与清理只作用于 WSL 条目', () => {
     const f = wslFixture(); fs.mkdirSync(path.dirname(f.codex));
+    vi.spyOn(localBridge, 'localMcpBridgeEntry').mockReturnValue({ command: 'native-bridge', args: [], env: {} });
     fs.writeFileSync(f.codex, '[mcp_servers.lan]\nurl = "http://192.168.1.10:47391/mcp"\n');
     expect(f.installer.install('codex').state).toBe('installed');
     const before = fs.readFileSync(f.codex, 'utf8');
     expect(f.installer.install('codex-wsl')).toMatchObject({ path: f.codex, state: 'installed' });
     let config: any = parseToml(fs.readFileSync(f.codex, 'utf8'));
-    expect(config.mcp_servers['feishu-kb'].url).toBe('http://127.0.0.1:47392/mcp');
+    expect(config.mcp_servers['feishu-kb'].command).toBe('native-bridge');
     expect(config.mcp_servers.lan.url).toBe('http://192.168.1.10:47391/mcp');
     expect(config.mcp_servers['feishu-kb-wsl']).toMatchObject({ command: 'cmd.exe', args: ['/d', '/v:on', '/c', '!FEISHU_SYNC_BRIDGE_SHIM!'] });
     expect(JSON.stringify(config.mcp_servers['feishu-kb-wsl'])).not.toContain('fixture-only');
@@ -165,7 +167,7 @@ describe('用户级 MCP 安装与清理', () => {
     expect(fs.readFileSync(f.codex, 'utf8')).toBe('model = "preserve"\n');
   });
 
-  it('migrates the managed shared entry to the bridge and native entries to HTTP', () => {
+  it.each([false, true])('migrates managed Codex entries and receipts (bridge already staged: %s)', (staged) => {
     const f = fixture();
     fs.mkdirSync(path.dirname(f.codex));
     fs.writeFileSync(f.codex, '[mcp_servers.other]\ncommand = "another-tool"\n');
@@ -179,12 +181,21 @@ describe('用户级 MCP 安装与清理', () => {
     const registryFile = path.join(f.dataRoot, 'mcp-client-installs.json');
     const registry = read(registryFile);
     registry.entries.agents = { ...registry.entries.claude, path: f.agents };
+    // Keep the legacy HTTP receipt, including when the bridge was staged separately.
+    const { installId } = registry.entries.codex;
+    const http = { http_headers: headers, url };
+    registry.entries.codex.digest = createHash('sha256').update(JSON.stringify(http)).digest('hex');
+    const transport = staged
+      ? `command = "bridge"\nargs = ["fixture.cjs"]\n[mcp_servers."feishu-kb".env]\nFEISHU_SYNC_MCP_INSTALL_ID = "${installId}"`
+      : `url = "${url}"\n[mcp_servers."feishu-kb".http_headers]\nAuthorization = "${headers.Authorization}"`;
+    fs.writeFileSync(f.codex, `[mcp_servers.other]\ncommand = "another-tool"\n# feishu-sync-mcp begin ${installId}\n[mcp_servers."feishu-kb"]\n${transport}\n# feishu-sync-mcp end ${installId}\n`);
     fs.writeFileSync(registryFile, JSON.stringify(registry));
     fs.copyFileSync(f.claude, f.agents);
     vi.spyOn(localBridge, 'localMcpBridgeEntry').mockReturnValue({ command: 'bridge', args: ['fixture.cjs'], env: {} });
     const installer = new McpClientInstaller({
       homeDir: f.home, dataRoot: f.dataRoot, info: () => info,
     });
+    expect(installer.status().find(({ target }) => target === 'codex')?.state).toBe('needs_update');
     installer.migrateManaged();
     expect(installer.status().map(({ state }) => state)).toEqual(['installed', 'installed', 'installed']);
     expect(read(f.agents).mcpServers['feishu-kb']).toEqual({
@@ -192,8 +203,11 @@ describe('用户级 MCP 安装与清理', () => {
     });
     expect(read(f.claude).mcpServers['feishu-kb']).toEqual({ type: 'http', url, headers });
     const config = parseToml(fs.readFileSync(f.codex, 'utf8')) as any;
-    expect(config.mcp_servers['feishu-kb']).toEqual({ url, http_headers: headers });
+    expect(config.mcp_servers['feishu-kb']).toEqual({ command: 'bridge', args: ['fixture.cjs'], env: { FEISHU_SYNC_MCP_INSTALL_ID: installId } });
+    expect(fs.readFileSync(f.codex, 'utf8')).not.toContain(headers.Authorization);
     expect(config.mcp_servers.other.command).toBe('another-tool');
+    installer.remove('codex');
+    expect(fs.readFileSync(f.codex, 'utf8')).toBe('[mcp_servers.other]\ncommand = "another-tool"\n');
   });
 
   it('合并到 .agents 并只清理本应用条目，保留其他配置和换行格式', () => {

@@ -172,22 +172,13 @@ function codexBlockRange(text: string, installId: string, name: string): { start
 }
 
 function codexBlock(entry: Record<string, unknown>, installId: string, newline: string, name: string): string {
-  const transport = typeof entry.url === 'string'
-    ? [
-      `url = ${JSON.stringify(entry.url)}`,
-      `[mcp_servers.${JSON.stringify(name)}.http_headers]`,
-      ...Object.entries(entry.http_headers as Record<string, string>).map(([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}`),
-    ]
-    : [
-      `command = ${JSON.stringify(entry.command)}`,
-      `args = ${JSON.stringify(entry.args)}`,
-      `[mcp_servers.${JSON.stringify(name)}.env]`,
-      ...Object.entries(entry.env as Record<string, string>).map(([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}`),
-    ];
   return [
     `# feishu-sync-mcp begin ${installId}`,
     `[mcp_servers.${JSON.stringify(name)}]`,
-    ...transport,
+    `command = ${JSON.stringify(entry.command)}`,
+    `args = ${JSON.stringify(entry.args)}`,
+    `[mcp_servers.${JSON.stringify(name)}.env]`,
+    ...Object.entries(entry.env as Record<string, string>).map(([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}`),
     `# feishu-sync-mcp end ${installId}`,
     '',
   ].join(newline);
@@ -285,17 +276,15 @@ export class McpClientInstaller {
       }
     }
     if ('url' in info) {
-      if (target === 'agents') {
+      if (target === 'agents' || target === 'codex') {
         try {
           const bridge = localMcpBridgeEntry(info, this.options.dataRoot);
-          return { type: 'stdio', ...bridge, env: { ...bridge.env, FEISHU_SYNC_MCP_INSTALL_ID: installId } };
+          return { ...(target === 'agents' ? { type: 'stdio' } : {}), ...bridge, env: { ...bridge.env, FEISHU_SYNC_MCP_INSTALL_ID: installId } };
         } catch {
           return problem('local_bridge_unavailable', '本机 MCP 桥接程序不可用，请更新或重新构建应用。');
         }
       }
-      return target === 'codex'
-        ? { url: info.url, http_headers: info.headers }
-        : { type: 'http', url: info.url, headers: info.headers };
+      return { type: 'http', url: info.url, headers: info.headers };
     }
     // Per-install marker prevents an old registry record claiming a new user entry.
     return { command: info.command, args: info.args, env: { ...info.env, FEISHU_SYNC_MCP_INSTALL_ID: installId } };
@@ -303,7 +292,13 @@ export class McpClientInstaller {
   private matchesOwnedEntry(target: McpClientTarget, current: unknown, owned: OwnedEntry, info: KbMcpInfoDto): boolean {
     const currentDigest = digest(current);
     if (currentDigest === owned.digest) return true;
-    if (target !== 'agents' || !info.available || !('url' in info)) return false;
+    if (!info.available || !('url' in info)) return false;
+    if (target === 'codex') {
+      // A bridge staged before the app update can still carry the original HTTP receipt.
+      return owned.digest === digest({ url: info.url, http_headers: info.headers })
+        && currentDigest === digest(this.entry(target, info, owned.installId));
+    }
+    if (target !== 'agents') return false;
     // Require both the original installed HTTP receipt and the exact interim
     // launcher. Entries without our receipt or with user edits remain protected.
     if (owned.digest !== digest({ type: 'http', url: info.url, headers: info.headers })) return false;
@@ -329,7 +324,8 @@ export class McpClientInstaller {
       if (!owned || owned.path !== file) return { target, path: file, state: 'conflict', message: '已有同名配置，应用不会覆盖或清理。' };
       if (!this.matchesOwnedEntry(target, current, owned, info)) return { target, path: file, state: 'modified', message: '配置已被其他程序或用户修改，应用不会覆盖或清理。' };
       if (isCodex(target) && !codexBlockRange(parsed.text, owned.installId, serverName(target))) return { target, path: file, state: 'modified', message: 'Codex 安装标记或其范围已被修改，应用不会覆盖或清理。' };
-      return { target, path: file, state: digest(current) === digest(this.entry(target, info, owned.installId)) ? 'installed' : 'needs_update' };
+      const desired = digest(this.entry(target, info, owned.installId));
+      return { target, path: file, state: owned.digest === desired && digest(current) === desired ? 'installed' : 'needs_update' };
     } catch (error) {
       return { target, path: file, state: 'invalid', message: error instanceof McpInstallError ? error.message : '无法读取配置文件。' };
     }

@@ -9,7 +9,7 @@ import { KB_MCP_INSTRUCTIONS, RAW_MCP_INSTRUCTIONS, registerKbTools } from './kb
 import { RawQueryService } from '../kb/raw-query-service.js';
 import fs from 'node:fs';
 import { resolveDataRoot } from '../modules/data-root.js';
-import { canRunLocalMcp, readLocalMcpConfig } from '../kb/local-mcp-policy.js';
+import { canRunLocalMcp, readLocalMcpConfig, startLocalMcpPolicyMonitor } from '../kb/local-mcp-policy.js';
 
 function readPathArg(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
@@ -43,13 +43,15 @@ async function main(): Promise<void> {
   });
   registerKbTools(server, service, {}, raw);
   await server.connect(new StdioServerTransport());
-  const policyTimer = setInterval(async () => {
-    if (await canRunLocalMcp(dataRoot)) return;
-    console.error('[kb-mcp]', unavailable);
-    await server.close();
-  }, 2000);
-  policyTimer.unref();
-  server.onclose = () => clearInterval(policyTimer);
+  const stopPolicyMonitor = startLocalMcpPolicyMonitor({
+    dataRoot,
+    intervalMs: 2000,
+    onDeny: async () => {
+      console.error('[kb-mcp]', unavailable);
+      await server.close();
+    },
+  });
+  server.onclose = () => stopPolicyMonitor();
   console.error('[kb-mcp] listening on stdio (toolsVersion=2)');
 }
 main().catch((error: unknown) => { console.error('[kb-mcp] fatal:', error); process.exitCode = 1; });
