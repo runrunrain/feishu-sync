@@ -587,6 +587,34 @@ describe('workbook content routes', () => {
     expect((await app.request('/api/mapping/workbook/token?sheet=7')).status).toBe(404);
   });
 
+  it('previews mixed shared strings with their formatting and downloads the original XLSX', async () => {
+    const { root, app } = await setup();
+    const file = path.join(root, 'Doc.xlsx');
+    const zip = await JSZip.loadAsync(fs.readFileSync(file));
+    const xml = await zip.file('xl/sharedStrings.xml')!.async('string');
+    const boldRun = '<r><rPr><b/></rPr><t>重点</t></r>';
+    zip.file('xl/sharedStrings.xml', xml
+      .replace('<t>a</t>', '<t/>' + boldRun)
+      .replace('<t>b</t>', '<t xml:space="preserve">前言 &amp; </t>' + boldRun));
+    const original = await zip.generateAsync({ type: 'nodebuffer' });
+    fs.writeFileSync(file, original);
+
+    const response = await app.request('/api/mapping/workbook/token?sheet=0');
+    expect(response.status).toBe(200);
+    const { sheet } = await response.json();
+    expect(sheet.cells).toEqual(expect.arrayContaining([
+      expect.objectContaining({ address: 'A1', text: '重点', richText: [
+        { text: '重点', font: expect.objectContaining({ bold: true }) },
+      ] }),
+      expect.objectContaining({ address: 'B1', text: '前言 & 重点', richText: [
+        { text: '前言 & ', font: expect.any(Object) },
+        { text: '重点', font: expect.objectContaining({ bold: true }) },
+      ] }),
+    ]));
+    const download = await app.request('/api/mapping/workbook/token/file');
+    expect(Buffer.from(await download.arrayBuffer())).toEqual(original);
+  });
+
   it('reports a retained workbook as older when the latest successful sync used CSV fallback', async () => {
     const { root, app } = await setup();
     fs.writeFileSync(path.join(root, 'Doc.md'), '<!--\nfeishu_sync:\n  source_acquisition: "csv-fallback"\n  previous_workbook: "Doc.xlsx"\n-->\n# Doc');

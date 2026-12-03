@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { reconstructWorkbookFromReads, type WorkbookReadClient, type WorkbookReadManifest } from './sheet-read-reconstruction.js';
 import type { WorkbookAttachment } from './sheet-attachments.js';
 import { workbookPathForMarkdown } from './workbook-source.js';
+import { readCompatibleWorkbook } from './workbook-reader.js';
 import { measureSyncPhase } from './sync-performance.js';
 export { workbookPathForMarkdown } from './workbook-source.js';
 import type { WorkbookCell, WorkbookFont, WorkbookPreview, WorkbookSheetLayout } from '../types/workbook.js';
@@ -20,12 +21,15 @@ const MAX_CELLS = 250_000;
 const MAX_IMAGE_BYTES = 24 * 1024 * 1024;
 
 /** Package validation precedes decompression/import. Never accept CLI JSON/HTML as XLSX. */
-export async function readWorkbookPackage(absolutePath: string): Promise<JSZip> {
-  const stat = fs.statSync(absolutePath);
+function readWorkbookBytes(absolutePath: string, stat = fs.statSync(absolutePath)): Buffer {
   if (!stat.isFile() || stat.size === 0 || stat.size > MAX_WORKBOOK_BYTES) {
     throw new Error('Excel 原件为空或超过 64 MB 读取上限');
   }
-  return parseWorkbookPackage(fs.readFileSync(absolutePath));
+  return fs.readFileSync(absolutePath);
+}
+
+export async function readWorkbookPackage(absolutePath: string): Promise<JSZip> {
+  return parseWorkbookPackage(readWorkbookBytes(absolutePath));
 }
 
 export async function parseWorkbookPackage(bytes: Buffer): Promise<JSZip> {
@@ -270,7 +274,8 @@ async function loadWorkbook(absolutePath: string): Promise<LoadedWorkbook> {
   let pending = cache.get(key);
   if (!pending) {
     pending = (async () => {
-      const zip = await readWorkbookPackage(absolutePath);
+      const bytes = readWorkbookBytes(absolutePath, stat);
+      const zip = await parseWorkbookPackage(bytes);
       const warnings: string[] = [];
       const theme = [...DEFAULT_THEME];
       const themeXml = await zip.file('xl/theme/theme1.xml')?.async('string');
@@ -292,8 +297,7 @@ async function loadWorkbook(absolutePath: string): Promise<LoadedWorkbook> {
           break;
         }
       }
-      const workbook = new ExcelJS.Workbook();
-      await workbook.xlsx.readFile(absolutePath);
+      const { workbook } = await readCompatibleWorkbook(bytes, zip);
       await restoreOriginalFontSizes(workbook, zip);
       return { workbook, theme, warnings };
     })();

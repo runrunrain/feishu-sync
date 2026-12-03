@@ -6,10 +6,11 @@ import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import * as SSF from 'ssf';
 import { resolveInside } from '../agent/path-guard.js';
+import { readCompatibleWorkbook, type WorkbookReadResult } from '../modules/workbook-reader.js';
 import { QueryError } from './search/query-error.js';
 import type { RawCatalog, RawCatalogEntry } from './raw-mcp-catalog.js';
 
-export interface LoadedRawWorkbook { workbook: ExcelJS.Workbook; contentHash: string; compatibility?: 'mixed_shared_string_prefix' }
+export interface LoadedRawWorkbook extends WorkbookReadResult { contentHash: string }
 const pending = new Map<string, Promise<LoadedRawWorkbook>>();
 
 export async function loadRawWorkbook(catalog: RawCatalog, entry: RawCatalogEntry): Promise<LoadedRawWorkbook> {
@@ -52,28 +53,9 @@ export async function loadRawWorkbook(catalog: RawCatalog, entry: RawCatalogEntr
         const expanded = files.reduce((sum, item) => sum + ((item as unknown as { _data?: { uncompressedSize?: number } })._data?.uncompressedSize ?? 0), 0);
         if (files.length > 10_000 || expanded > 256 * 1024 * 1024) throw new QueryError('raw_workbook_unreadable', 'Excel 解压内容超过读取上限；可使用 raw_read 查看已有文本和 CSV。', { reason: 'expanded_too_large' });
         if (!zip.file('[Content_Types].xml') || !zip.file('xl/workbook.xml')) throw new QueryError('raw_workbook_unreadable', 'Excel 文件缺少必要的工作簿结构。', { reason: 'invalid_archive' });
-        let workbook = new ExcelJS.Workbook();
-        let compatibility: LoadedRawWorkbook['compatibility'];
-        try {
-          await workbook.xlsx.load(bytes as unknown as Parameters<ExcelJS.Workbook['xlsx']['load']>[0]);
-        } catch (error) {
-          // Some workbooks prefix rich-text runs with a direct <t>. ExcelJS 4
-          // treats that string as its model and then mutates it. Normalize only
-          // this mixed form in memory, retaining non-empty text as an initial run.
-          const shared = zip.file('xl/sharedStrings.xml');
-          if (!shared || !(error instanceof Error) || !/Cannot create property 'richText' on string/.test(error.message)) throw error;
-          const xml = await shared.async('string');
-          const normalized = xml.replace(/(<si\b[^>]*>\s*)(<t(?:\s[^>]*)?>([^<]*)<\/t>|<t(?:\s[^>]*)?\s*\/>)(?=\s*<r(?:\s|>))/g,
-            (_match, opening: string, textNode: string, text: string | undefined) => opening + (text ? `<r>${textNode}</r>` : ''));
-          if (normalized === xml) throw error;
-          zip.file('xl/sharedStrings.xml', normalized);
-          const repaired = await zip.generateAsync({ type: 'nodebuffer', compression: 'STORE' });
-          workbook = new ExcelJS.Workbook();
-          await workbook.xlsx.load(repaired as unknown as Parameters<ExcelJS.Workbook['xlsx']['load']>[0]);
-          compatibility = 'mixed_shared_string_prefix';
-        }
-        if (!workbook.worksheets.length) throw new QueryError('raw_workbook_unreadable', 'Excel 工作簿没有可读取的工作表。', { reason: 'empty_workbook' });
-        return { workbook, contentHash, ...(compatibility ? { compatibility } : {}) };
+        const result = await readCompatibleWorkbook(bytes, zip);
+        if (!result.workbook.worksheets.length) throw new QueryError('raw_workbook_unreadable', 'Excel 工作簿没有可读取的工作表。', { reason: 'empty_workbook' });
+        return { ...result, contentHash };
       })();
       pending.set(key, promise);
       while (pending.size > 2) pending.delete(pending.keys().next().value!);
