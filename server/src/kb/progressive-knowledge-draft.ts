@@ -14,8 +14,18 @@ export function selectProgressiveKnowledgeDraft(input: {
   allPaths: ReadonlySet<string>;
   newPaths: ReadonlySet<string>;
   coverage: KnowledgeDraftFile['coverage'];
-}): KnowledgeDraftFile {
+}): KnowledgeDraftFile | null {
   const { liveDraft, baselineKnowledge, allPaths, newPaths } = input;
+  // A move preserves the ID. Publishing just its old owner would lose the
+  // object; publishing just its new owner would duplicate it in CURRENT.
+  const oldOwners = new Map(baselineKnowledge?.objects.filter(object => !object.tombstone && object.canonical)
+    .map(object => [object.objectId, object.canonical!.path]));
+  for (const object of liveDraft.objects) {
+    const from = oldOwners.get(object.objectId);
+    if (!object.tombstone && object.canonical && from && newPaths.has(from) !== newPaths.has(object.canonical.path)) {
+      return null;
+    }
+  }
   const baselinePaths = new Set([...allPaths].filter((docPath) => !newPaths.has(docPath)));
   const liveObjects = liveDraft.objects.filter((object) => !object.tombstone && object.canonical && newPaths.has(object.canonical.path));
   const baselineObjects = baselineKnowledge

@@ -158,6 +158,23 @@ describe('Leader 工具面（§3.4）', () => {
     ]);
   });
 
+  it('shows unresolved coverage for its own source, with important items first', async () => {
+    const setup = makeV2('b-coverage-feedback');
+    await call(setup.leader.token, 'build_manifest', {});
+    const draft = setup.state.knowledgeDraft!;
+    draft.coverage = ['normal', 'normal', 'normal', 'important'].map((importance, i) => ({
+      itemId: `coverage-${i}`, category: 'rule', importance: importance === 'important' ? 'important' : 'normal',
+      reason: '需要核对正文', disposition: 'unresolved', targetObjectIds: [],
+      sourceRef: { sourceId: 'tokA', sourceSnapshotHash: 'hash', resourceId: 'tokA', resourceHash: 'hash' },
+    }));
+    const manifest = JSON.parse((await call(setup.leader.token, 'build_manifest', {})).content[0]!.text);
+    const coverage = manifest.entries.find((source: { objToken: string }) => source.objToken === 'tokA').unresolvedCoverage;
+    expect(coverage.count).toBe(4);
+    expect(coverage.items).toHaveLength(3);
+    expect(coverage.items[0]).toMatchObject({ itemId: 'coverage-3', reason: '需要核对正文', importance: 'important' });
+    expect(manifest.entries.find((source: { objToken: string }) => source.objToken === 'tokB')).not.toHaveProperty('unresolvedCoverage');
+  });
+
   it.each([[false, 'merge', false], [true, 'merge', false], [true, 'remove', false], [true, 'merge', true]] as const)('Leader 可登记有依据的迁移（旧对象无逐条证据=%s，类型=%s，同文档来源细化=%s）', async (legacy, kind, sourceCorrection) => {
     const buildId = `b-leader-migration-${legacy}-${kind}-${sourceCorrection}`;
     const localOutput = path.join(dataRoot, `migration-output-${legacy}-${kind}-${sourceCorrection}`);

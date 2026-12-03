@@ -1,3 +1,5 @@
+import type { ValidationIssue } from './knowledge-schema.js';
+
 /** Publication issue policy. Unregistered rules fail closed; callers must supply
  * attribution only when they can prove an issue is outside the changed scope. */
 export type GateAction = 'block' | 'warn' | 'drop';
@@ -19,6 +21,20 @@ const STANDARD: Readonly<Record<string, { action: GateAction; scopeDemotable?: t
 };
 
 type Issue = { code: string; rule?: string; severity?: 'blocking' | 'warning'; demotedFrom?: 'blocking' };
+
+/** Only the progressive log is incremental. Reports and final validation use the full issue list. */
+export function newProgressiveWarnings(warnings: ValidationIssue[], previous: Set<string>): ValidationIssue[] {
+  const current = new Set<string>();
+  const fresh = warnings.filter(issue => {
+    const key = JSON.stringify([issue.code, issue.rule, issue.field, issue.objectId, issue.edgeId, issue.docPath, issue.demotedFrom, issue.message]);
+    const seen = previous.has(key) || current.has(key);
+    current.add(key);
+    return !seen;
+  });
+  previous.clear();
+  for (const key of current) previous.add(key);
+  return fresh;
+}
 
 export function applyGatePolicy<T extends Issue>(
   issues: T[], policy: GatePolicy, attributable?: (issue: T) => boolean,

@@ -94,7 +94,7 @@ import {
   type WorkbookEvidencePayload,
 } from './evidence-resources.js';
 import { evidenceBudgetForPublication } from './evidence-budget.js';
-import { applyGatePolicy } from './gate-policy.js';
+import { applyGatePolicy, newProgressiveWarnings } from './gate-policy.js';
 import { gateAttribution } from './gate-attribution.js';
 import { EVIDENCE_BUDGET_MAX_BYTES } from '../types/agent-knowledge.js';
 import {
@@ -206,6 +206,8 @@ interface BuildMetricsCollector {
 
 interface InMemoryBuild {
   id: string;
+  progressiveWarningKeys?: Set<string>;
+  progressiveHumanReviewCount?: number;
   gatePolicy: import('./gate-policy.js').GatePolicy;
   /** 基座在创建构建时固定，设置变更只影响之后的新构建。 */
   backend?: 'pi' | 'claude-code';
@@ -1870,6 +1872,7 @@ export class KbBuildService extends EventEmitter {
     });
     const filteredDraft = selectProgressiveKnowledgeDraft({ buildId, liveDraft, baselineKnowledge,
       baselineDocs: baseManifest?.docs ?? [], allPaths, newPaths: new Set(newPaths), coverage: [] });
+    if (!filteredDraft) return;
     const objectIds = new Set(filteredDraft.objects.map((object) => object.objectId));
     const promotedObjectIds = new Set(filteredDraft.objects.filter((object) => object.canonical && newPaths.includes(object.canonical.path))
       .map((object) => object.objectId));
@@ -7651,10 +7654,22 @@ export class KbBuildService extends EventEmitter {
       draftPaths: input.mode === 'incremental' && draftEvidenceScopePaths !== undefined
         ? new Set(draftEvidenceScopePaths) : undefined, sourcePaths, changedSources });
     const classified = applyGatePolicy([...evidenceBlocking, ...gates.blocking, ...gates.warnings], policy, attributable);
+    for (const issue of [...classified.blocking, ...classified.warnings]) {
+      if (issue.rule !== 'migration_unexplained_loss') continue;
+      const previous = previousKnowledge?.objects.find(object => object.objectId === issue.objectId);
+      if (previous?.canonical) {
+        issue.docPath = previous.canonical.path;
+        issue.message += `（原文档 ${previous.canonical.path}，对象「${previous.title}」）`;
+      }
+    }
     const blocking = classified.blocking;
     const warnings = classified.warnings;
     input.reportWarnings?.push(...warnings.map(KbBuildService.knowledgeIssueToReport));
-    if (classified.dropped > 0) this.emitLog(input.buildId, 'info', `高风险断言 ${classified.dropped} 项（治理未启用，不要求人审）`);
+    const stage = input.publicationStage === 'progressive' ? this.active.get(input.buildId) : undefined;
+    if (classified.dropped > 0 && stage?.progressiveHumanReviewCount !== classified.dropped) {
+      this.emitLog(input.buildId, 'info', `含高风险断言的对象 ${classified.dropped} 个（治理未启用，不要求人审）`);
+    }
+    if (stage) stage.progressiveHumanReviewCount = classified.dropped;
     if (blocking.length > 0) {
       writeReport(input.outputRoot, input.buildId, [
         ...blocking.map(KbBuildService.knowledgeIssueToReport),
@@ -7675,19 +7690,22 @@ export class KbBuildService extends EventEmitter {
         reportPath: path.join(input.outputRoot, '.builds', input.buildId, 'report.json'),
         nextAction: '按每类阻断修订；对象身份问题先检查 build_manifest.identityGaps 并登记语义迁移。候选与凭据未变化时不要重复申请。' } });
     }
-    if (warnings.length <= 8) {
-      for (const warning of warnings) {
-        this.emitLog(input.buildId, 'warn', `知识门禁警告 ${warning.code}：${warning.message}`);
+    const visible = stage ? newProgressiveWarnings(warnings, stage.progressiveWarningKeys ??= new Set()) : warnings;
+    const warningText = (issue: ValidationIssue) => issue.demotedFrom === 'blocking'
+      ? `${issue.message}（标准模式按警告记录）` : issue.message;
+    if (visible.length <= 8) {
+      for (const warning of visible) {
+        this.emitLog(input.buildId, 'warn', `知识门禁警告 ${warning.code}：${warningText(warning)}`);
       }
     } else {
       const byCode = new Map<string, ValidationIssue[]>();
-      for (const warning of warnings) {
+      for (const warning of visible) {
         const group = byCode.get(warning.code) ?? [];
         group.push(warning);
         byCode.set(warning.code, group);
       }
       for (const [code, group] of byCode) {
-        const examples = group.slice(0, 2).map((warning) => warning.message.slice(0, 160)).join('；');
+        const examples = group.slice(0, 2).map((warning) => warningText(warning).slice(0, 160)).join('；');
         this.emitLog(input.buildId, 'warn', `知识门禁警告 ${code}：${group.length} 项；示例：${examples}`);
       }
     }

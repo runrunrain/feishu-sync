@@ -142,6 +142,7 @@ import {
   type ReviewDependencyValues,
 } from '../kb/review-authority.js';
 import { getKbQueryService, QueryError } from '../kb/search/kb-query-service.js';
+import { sourceVersionWarning } from '../kb/search/query-metadata.js';
 import { splitAnchor } from '../kb/search/outline.js';
 import { hashImageFile, inlineImageBlocks, resolveSourceImages, extractWhiteboardBypassTexts, type ImageDescriptionLike, type WhiteboardTextMap } from '../kb/source-images.js';
 import type { PathClaims } from '../kb/path-claims.js';
@@ -5190,12 +5191,22 @@ export class AgentToolService {
     const sourceEntries = scope === 'all'
       ? state.snapshot.entries
       : state.snapshot.entries.filter((entry) => state.mode === 'full' || state.workset.has(entry.objToken));
+    const draft = this.loadKnowledgeDraft(state);
+    const unresolvedBySource = new Map<string, CoverageItem[]>();
+    for (const item of draft.coverage ?? []) {
+      if (item.disposition !== 'unresolved') continue;
+      const sourceId = item.sourceRef.sourceId;
+      const group = unresolvedBySource.get(sourceId) ?? [];
+      group.push(item);
+      unresolvedBySource.set(sourceId, group);
+    }
     const entries = sourceEntries.map((entry) => {
       const previous = publishedSourceByToken.get(entry.objToken);
       const visionImproved = visionDescriptionImproved(previous,
         visionDescriptionVersion(state.imageDescriptions?.get(entry.objToken)));
       const changeType = state.workset.get(entry.objToken) ?? (state.mode === 'full' ? 'rebuild' : null);
       const assembled = this.assembleBuildRead(state, entry);
+      const unresolved = unresolvedBySource.get(entry.objToken);
       const sourceAvailability = isPermissionDeniedSourcePlaceholder(assembled.resources[0]?.lines.join('\n') ?? '')
         ? 'permission_denied_placeholder'
         : isUnresolvedSyncedReferencePlaceholder(assembled.resources[0]?.lines.join('\n') ?? '')
@@ -5205,10 +5216,17 @@ export class AgentToolService {
         objType: entry.objType,
         title: entry.title,
         relPath: entry.relPath,
+        versionLabelWarning: sourceVersionWarning(entry),
         contentHash: entry.contentHash,
         objEditTime: entry.objEditTime,
         changeType,
         sourceAvailability,
+        ...(unresolved?.length ? { unresolvedCoverage: {
+          count: unresolved.length,
+          items: [...unresolved].sort((a, b) => Number(b.importance === 'important') - Number(a.importance === 'important'))
+            .slice(0, 3).map(item => ({ itemId: item.itemId, category: item.category,
+              importance: item.importance ?? 'normal', reason: item.reason?.slice(0, 160) })),
+        } } : {}),
         // Mechanical size/outline hints let the Leader split multi-topic sheets
         // before a writer consumes an entire large source in one model turn.
         sourceShape: summarizeRawSourceShape(assembled),
@@ -5235,7 +5253,7 @@ export class AgentToolService {
       ? new KbVersionStore(context.options.outputRoot).readKnowledgeManifest(published.releaseId) : null;
     const bodyCache = new Map<string, string>();
     const identityGaps = objectMigrationGaps({
-      previous: priorKnowledge, draft: this.loadKnowledgeDraft(state), plan: migrationPlan,
+      previous: priorKnowledge, draft, plan: migrationPlan,
       previousDocSources: new Map(published?.docs?.map((doc) => [doc.path, doc.sources]) ?? []),
       currentDocSources: new Map([...(state.docMeta ?? [])].map(([docPath, meta]) => [docPath, meta.sources])),
       previousDocBody: (docPath) => {

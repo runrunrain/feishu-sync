@@ -30,7 +30,7 @@ describe('progressive knowledge draft', () => {
     const selected = selectProgressiveKnowledgeDraft({
       buildId: 'b1', liveDraft, baselineKnowledge, baselineDocs,
       allPaths: new Set(['base.md', 'new.md']), newPaths: new Set(['new.md']), coverage: [],
-    });
+    })!;
     expect(selected.docs['base.md']).toMatchObject({ basis: 'published', carriedHash: 'sha256:published' });
     expect(selected.docs['new.md']).toMatchObject({ basis: 'draft', revision: 1 });
     expect(selected.objects.map((item) => item.objectId)).toEqual(['ko-base', 'ko-new']);
@@ -38,15 +38,18 @@ describe('progressive knowledge draft', () => {
     expect(selected.clientKeys).toEqual({ fresh: 'ko-new' });
   });
 
-  it('rejects a new object that migrates out of a carried document', () => {
-    const liveDraft = { schemaVersion: 1, buildId: 'b1', docs: { 'new.md': { docId: 'd-new', revision: 1 } },
+  it('defers either half of a move and keeps the original ID when both paths publish together', () => {
+    const liveDraft = { schemaVersion: 1, buildId: 'b1', docs: { 'new.md': { docId: 'd-new', revision: 1 }, 'base.md': { docId: 'd-base', revision: 2 } },
       clientKeys: {}, evidenceKeys: {}, objects: [object('same', 'new.md')],
       presentations: [], relations: [], evidence: [], coverage: [], calls: {} } as unknown as KnowledgeDraftFile;
     const baselineKnowledge = { objects: [object('same', 'base.md')], presentations: [], relations: [], evidence: [], coverage: [] } as unknown as KnowledgeManifest;
-    expect(() => selectProgressiveKnowledgeDraft({ buildId: 'b1', liveDraft, baselineKnowledge,
+    const select = (...paths: string[]) => selectProgressiveKnowledgeDraft({ buildId: 'b1', liveDraft, baselineKnowledge,
       baselineDocs: [{ path: 'base.md', docId: 'd-base', contentHash: 'sha256:published' }] as KbManifest['docs'],
-      allPaths: new Set(['base.md', 'new.md']), newPaths: new Set(['new.md']), coverage: [],
-    })).toThrow('跨未审文档迁移');
+      allPaths: new Set(['base.md', 'new.md']), newPaths: new Set(paths), coverage: [],
+    });
+    expect(select('base.md')).toBeNull();
+    expect(select('new.md')).toBeNull();
+    expect(select('base.md', 'new.md')?.objects).toEqual([object('same', 'new.md')]);
   });
 
   it('final publish checks new evidence only in drafts changed since this build promoted them', () => {

@@ -948,10 +948,10 @@ export function validateKnowledgeGraph(km: KnowledgeManifest): ValidationIssue[]
     } else if (item.disposition === 'unresolved') {
       if (item.importance === 'important') {
         issues.push(issue('kb_coverage_invalid', 'disposition',
-          `高风险 unresolved 阻止发布：${item.itemId}（category=${item.category}）`, 'blocking', { ...refs, rule: 'coverage_important_unresolved' }));
+          `重要覆盖项尚未确定去向：${item.itemId}（来源 ${item.sourceRef.sourceId}，分类 ${item.category}）`, 'blocking', { ...refs, edgeId: item.itemId, rule: 'coverage_important_unresolved' }));
       } else {
         issues.push(issue('kb_coverage_invalid', 'disposition',
-          `普通未处理项（warning，进覆盖元数据）：${item.itemId}`, 'warning', refs));
+          `普通覆盖项尚未确定去向：${item.itemId}（来源 ${item.sourceRef.sourceId}，分类 ${item.category}）`, 'warning', { ...refs, edgeId: item.itemId }));
       }
     } else if (!item.reason || !item.reason.trim()) {
       issues.push(issue('kb_coverage_invalid', 'reason',

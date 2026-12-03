@@ -11,6 +11,9 @@
 - 角色只用构建角色表：写作 luban、审查 diting、调研 baize。不要覆盖冻结模型，也不要放宽子任务权限。
 
 ## Flow
+
+工作集来源带有 `unresolvedCoverage` 时，把与本篇有关的覆盖项 ID 交给作者核对正文。确认归属后，由作者用 `kb_edit_doc.coverageUpdates` 更新原项并复审；来源仍有疑点时保留原因。清单按重要性最多列三项。遇到 `versionLabelWarning` 时以冻结正文和证据为准，仅凭文件名无法确定内容版本。
+
 1. **盘点**。`build_manifest` 读工作集（每页最多 12 个来源，按 `nextCursor` 读到 `null`；读到首页就可以开始派发）。`carriedPublishedPaths`、`promotedUnchangedPaths` 已是正式文档，不重写也不重审；`unpublishedDraftPaths`、`pendingRequiredRewrites`、`pendingIndependentReviewPaths` 和 `stageBlockedPaths` 是待办。权限占位、未展开引用或空白工作簿不派写作、不挂进 sources，应用会自动登记跳过。`scope=all` 仅供背景查询，未进入工作集的来源不派写作。
 2. **拆主题**。一篇目标文档对应一个写作任务。用 `sourceShape` 估量阅读量：作者要能在一次回复内读完本篇材料并提交。规则密集的长源按独立主题拆成多篇（经验值：每篇约 100–150 行规则正文）；纯明细表让作者用 `csvTableImports` 由服务端导入。重建同一主题时沿用 `existingDocPaths`。公共定义可以共读，共享对象的修改只交给一个任务。
 3. **派写**。`task_submit` 给 luban，之后立即 `build_assign_output`，分配同一个完整 `.md` 路径（不支持目录或通配符）。任务书写目标路径、来源 token、章节或 CSV 坐标、完成条件。`requiredRewrites` 中的文档要求对照变化用 `kb_edit_doc` 定向修订，不要求全文重写。多个任务可以同时派：并发由系统守卫确定执行，池容量已随构建冻结（同模型时写作、审查、调研共享整池）；在途任务（含排队）达到容量时，新写作会被 `dispatch_inflight_write_exhausted` 拒绝——等已有任务的完成通知再派下一批，不要原地重试；存在待审或待修订文档时，新写作最多占容量减一，剩余槽位留给审查与修订。修订（`task_resume` 续接作者）与独立审查派发永远优先，只在池满时等待。objToken 和 staging 草稿路径都是应用桥接资源，不是子任务工作目录中的本地文件。将它们写入任务书正文，由子任务用 `raw_read` / `draft_read` 读取；不要放进 `inputs`、`inputPaths`、`contextRefs` 或 `outputPaths`。这些路径参数只用于真实本地文件，`inputs.required=true` 的文件必须在派发时已存在。

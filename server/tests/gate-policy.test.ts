@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyGatePolicy } from '../src/kb/gate-policy.js';
+import { applyGatePolicy, newProgressiveWarnings } from '../src/kb/gate-policy.js';
 
 const warningRules = [
   'body_contains_change_history', 'body_contains_source_metadata', 'total_too_large',
@@ -8,6 +8,20 @@ const warningRules = [
 ];
 
 describe('publication gate policy', () => {
+  it('logs recurring stage warnings once, but reports changes and reopened issues', () => {
+    const first = { code: 'kb_coverage_invalid', field: 'disposition', severity: 'warning' as const, message: '待核对 A', edgeId: 'A' };
+    const second = { ...first, message: '待核对 B', edgeId: 'B' };
+    const previous = new Set<string>();
+    expect(newProgressiveWarnings([first], previous)).toEqual([first]);
+    const report = [first, second];
+    expect(newProgressiveWarnings(report, previous)).toEqual([second]);
+    expect(report).toEqual([first, second]);
+    expect(newProgressiveWarnings([second], previous)).toEqual([]);
+    expect(newProgressiveWarnings([first, second], previous)).toEqual([first]);
+    const changed = { ...first, message: '归属已变化' };
+    expect(newProgressiveWarnings([changed], previous)).toEqual([changed]);
+  });
+
   it.each(warningRules)('%s is a warning only in standard mode', (rule) => {
     const issue = { code: 'original', rule, severity: 'blocking' as const };
     expect(applyGatePolicy([issue], { strict: true, version: 1 }).blocking).toEqual([issue]);
