@@ -273,6 +273,17 @@ export class BuildActorError extends Error {
 const VALID_TASK_ID = /^[A-Za-z0-9._:-]{1,120}$/;
 const nowIso = () => new Date().toISOString();
 
+/**
+ * P0.4a（kb-build-optimization-v2）：pending 身份等待创建事件确认的观测窗口与
+ * 默认等待上限。子任务桥接（claude-bridge.cjs）首次 GET /api/agent-internal/tools
+ * 常早于 Leader RPC tool_execution_end 几百毫秒到达，拿到 pending 只读面后
+ * Pi/amagi 客户端只能靠 list_changed 轮询兜底；路由层在窗口内短等确认即可
+ * 首次拿到完整工具面。窗口自首次触达（ensurePendingIdentity）起算——创建事件
+ * 迟迟不到或已丢失时不让每个后续 tools/list 都平白等待。
+ */
+export const ACTOR_CONFIRMATION_WAIT_WINDOW_MS = 3_000;
+export const ACTOR_CONFIRMATION_WAIT_DEFAULT_MS = 1_200;
+
 export interface RegisterTaskCreationInput {
   nativeTaskId: string;
   parentTaskId?: string | null;
@@ -317,6 +328,8 @@ export class BuildActorStore {
   private publishWindow: { draftHash: string; requestId: string } | null = null;
   /** 已追加到 events.jsonl 的事件数（load 后同步；避免全量重写追加型日志） */
   private persistedEventCount = 0;
+  /** P0.4a：等待身份确认的一次性监听器（nativeTaskId → 监听器集合；确认/撤销/换代即唤醒）。 */
+  private confirmationWaiters = new Map<string, Set<(confirmed: boolean) => void>>();
 
   constructor(input: { buildId: string; stagingRoot: string; generation?: number; extraRoles?: Record<string, V2RoleToolset> }) {
     if (!VALID_TASK_ID.test(input.buildId)) throw new BuildActorError('invalid_request', `无效构建标识: ${input.buildId}`);
@@ -385,6 +398,7 @@ export class BuildActorStore {
       const paths = Array.isArray(receipt.result?.paths) ? receipt.result.paths : [];
       for (const docPath of paths) if (typeof docPath === 'string') this.lastAuthorByPath.set(docPath, receipt.authorTaskId);
     }
+    this.wakeAllConfirmationWaiters(false);
   }
 
   // ------------------------------------------------------------------
@@ -412,6 +426,7 @@ export class BuildActorStore {
       }
     }
     this.generation = generation;
+    this.wakeAllConfirmationWaiters(false);
     this.appendEvent({ source: 'tool-service', type: 'generation_rotated', generation, payload: { generation, reason } });
     this.persist();
   }
@@ -482,12 +497,15 @@ export class BuildActorStore {
         revokedReason: null,
       };
     if (existing?.status === 'revoked') {
+      this.wakeConfirmationWaiters(input.nativeTaskId, false);
       throw new BuildActorError('actor_revoked', `任务 ${input.nativeTaskId} 已撤销，不能确认`, 401);
     }
     if (!resolveV2RoleToolset(agent, this.extraRoles)) {
+      this.wakeConfirmationWaiters(input.nativeTaskId, false);
       throw new BuildActorError('actor_role_unknown', `角色不在构建角色表内: ${agent}`, 403);
     }
     this.actors.set(input.nativeTaskId, actor);
+    if (actor.status === 'confirmed') this.wakeConfirmationWaiters(input.nativeTaskId, true);
     // 续接继承：作者链的 active 分配转移到新任务 ID，链上旧任务写资格撤销（§4.2）
     if (input.parentTaskId) {
       const parentTaskId: string = input.parentTaskId;
@@ -527,6 +545,7 @@ export class BuildActorStore {
         parent.status = 'revoked';
         parent.revokedAt = nowIso();
         parent.revokedReason = 'superseded_by_resume';
+        this.wakeConfirmationWaiters(parentTaskId, false);
       }
       // 链上其它持有者（非直接父）同样被本次续接取代
       for (const holderId of transferredHolders) {
@@ -536,6 +555,7 @@ export class BuildActorStore {
           holder.status = 'revoked';
           holder.revokedAt = nowIso();
           holder.revokedReason = 'superseded_by_lineage_resume';
+          this.wakeConfirmationWaiters(holderId, false);
         }
       }
       this.appendEvent({ source: 'leader-rpc', type: 'actor_inherited', taskId: input.nativeTaskId,
@@ -574,6 +594,61 @@ export class BuildActorStore {
     return actor;
   }
 
+  /**
+   * 等待 pending 身份被创建事件确认（P0.4a；GET /api/agent-internal/tools 路由调用）：
+   * - 已 confirmed → true；已 revoked → false；未登记 → false（不等待）；
+   * - pending 且距首次触达 < ACTOR_CONFIRMATION_WAIT_WINDOW_MS：挂起一次性监听器，
+   *   registerTaskCreation / revokeActor / 换代 / 发布窗口结算任一发生立即唤醒；
+   *   超时（与窗口剩余取小）返回 false；
+   * - pending 已超出观测窗口（创建事件迟迟未到或已丢失）：立即 false。
+   * 绝不抛错、绝不把 pending 升级为 confirmed——等待结果只决定何时读取工具面，
+   * 工具面仍由调用方按账本状态裁决。
+   */
+  waitForConfirmation(nativeTaskId: string, timeoutMs: number = ACTOR_CONFIRMATION_WAIT_DEFAULT_MS): Promise<boolean> {
+    const actor = this.actors.get(nativeTaskId);
+    if (!actor) return Promise.resolve(false);
+    if (actor.status !== 'pending') return Promise.resolve(actor.status === 'confirmed');
+    const age = Date.now() - Date.parse(actor.createdAt);
+    if (!Number.isFinite(age)) return Promise.resolve(false);
+    const waitMs = Math.min(timeoutMs, ACTOR_CONFIRMATION_WAIT_WINDOW_MS - age);
+    if (waitMs <= 0) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      // 唤醒后从监听器集合自移除；超时回调同样走 wake(false)，Promise 只结算一次。
+      // F06（W5）：提前唤醒时立即释放定时器，不让 1200ms 的 timer 继续持有本闭包与账本引用。
+      let timer: NodeJS.Timeout | undefined;
+      const wake = (confirmed: boolean): void => {
+        if (timer) clearTimeout(timer);
+        timer = undefined;
+        this.removeConfirmationWaiter(nativeTaskId, wake);
+        resolve(confirmed);
+      };
+      const waiters = this.confirmationWaiters.get(nativeTaskId) ?? new Set();
+      waiters.add(wake);
+      this.confirmationWaiters.set(nativeTaskId, waiters);
+      timer = setTimeout(() => wake(false), waitMs);
+      (timer as NodeJS.Timeout & { unref?: () => void }).unref?.();
+    });
+  }
+
+  private removeConfirmationWaiter(nativeTaskId: string, wake: (confirmed: boolean) => void): void {
+    const waiters = this.confirmationWaiters.get(nativeTaskId);
+    if (!waiters) return;
+    waiters.delete(wake);
+    if (waiters.size === 0) this.confirmationWaiters.delete(nativeTaskId);
+  }
+
+  /** 唤醒等待该身份的监听器（confirmed=创建事件已确认；false=撤销/换代/发布窗口关闭/登记被拒）。 */
+  private wakeConfirmationWaiters(nativeTaskId: string, confirmed: boolean): void {
+    const waiters = this.confirmationWaiters.get(nativeTaskId);
+    if (!waiters) return;
+    this.confirmationWaiters.delete(nativeTaskId);
+    for (const wake of [...waiters]) wake(confirmed);
+  }
+
+  private wakeAllConfirmationWaiters(confirmed: boolean): void {
+    for (const nativeTaskId of [...this.confirmationWaiters.keys()]) this.wakeConfirmationWaiters(nativeTaskId, confirmed);
+  }
+
   revokeActor(nativeTaskId: string, reason: string): void {
     const actor = this.actors.get(nativeTaskId);
     if (!actor) return;
@@ -586,6 +661,7 @@ export class BuildActorStore {
         assignment.revokedAt = nowIso();
       }
     }
+    this.wakeConfirmationWaiters(nativeTaskId, false);
     this.appendEvent({ source: 'tool-service', type: 'actor_revoked', taskId: nativeTaskId, payload: { reason } });
     this.persist();
   }
@@ -1131,6 +1207,8 @@ export class BuildActorStore {
     record.result = result;
     record.settledAt = nowIso();
     if (this.publishWindow?.requestId === requestId) this.publishWindow = null;
+    // 发布窗口关闭：子任务写令牌由宿主撤销，等待确认的 tools/list 不再有意义
+    this.wakeAllConfirmationWaiters(false);
     this.appendEvent({ source: 'tool-service', type: 'publish_settled', payload: { requestId, status } });
     this.persist();
   }
@@ -1214,6 +1292,7 @@ export class BuildActorStore {
       }
     }
     this.generation = Math.max(this.generation, payload.generation);
+    this.wakeAllConfirmationWaiters(false);
     this.persist();
   }
 }

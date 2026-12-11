@@ -48,7 +48,156 @@ export function parseScopedProcesses(raw: string, homes: readonly string[], uid:
     .map(({ pid, ppid, uid: owner }) => ({ pid, ppid, uid: owner }));
 }
 
+// ── Windows：Win32_Process CIM 快照（PowerShell 单次查询）──
+
+/** Win32_Process 快照行。CommandLine 可能含凭据：绝不写入日志或报告。 */
+export interface WindowsProcessRow {
+  pid: number;
+  ppid: number;
+  /** 可执行文件名（node.exe / pi.exe …）；不可得 → null。 */
+  name: string | null;
+  /** 完整命令行；权限受限或系统进程 → null。 */
+  commandLine: string | null;
+  /** CIM CreationDate UTC ticks（与 amagi `win32:<ticks>` 出生令牌同源）；不可得 → null。 */
+  creationTicks: bigint | null;
+}
+
+/** 以 base64(UTF-8 JSON) 输出：规避控制台代码页/BOM 对非 ASCII 路径的破坏；
+ * ticks 以字符串传输（Int64 超出 JS 安全整数）。自检：快照必须含 PowerShell
+ * 自身，否则视为不完整 fail-closed。 */
+const WINDOWS_SCOPED_PROCESS_TABLE = `
+$ErrorActionPreference = 'Stop'
+$processes = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,Name,CommandLine,CreationDate)
+if ($PID -notin $processes.ProcessId) { throw 'Incomplete process table' }
+$rows = @(foreach ($proc in $processes) {
+  [pscustomobject]@{
+    p = $proc.ProcessId
+    pp = $proc.ParentProcessId
+    n = $proc.Name
+    c = $proc.CommandLine
+    t = $(if ($proc.CreationDate) { [string]$proc.CreationDate.ToUniversalTime().Ticks } else { $null })
+  }
+})
+$json = ConvertTo-Json -InputObject $rows -Compress
+[Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
+`;
+
+/** Pi / Node 形运行时可执行名（与 POSIX 侧 opaqueRuntimes 同集合）。 */
+const WINDOWS_RUNTIME_NAME = /^(?:pi|node|nodejs|bun)(?:\.exe)?$/i;
+
+/** Windows 路径归一：小写（大小写不敏感）、`/` 与 `\` 等价、去 `\\?\` 前缀与尾分隔符；
+ * `\\?\UNC\server\share` 长路径形式还原为标准 UNC 双反斜杠 `\\server\share`（F04）。 */
+function normalizeWindowsPath(value: string): string {
+  let text = value.startsWith('\\\\?\\UNC\\') ? `\\\\${value.slice(8)}` : value.startsWith('\\\\?\\') ? value.slice(4) : value;
+  text = path.win32.normalize(text).toLowerCase();
+  return text.length > 3 ? text.replace(/\\+$/, '') : text;
+}
+
+/** 解析 PowerShell 快照输出；任一行形状非法、pid 重复或空表 → null（不猜测）。 */
+export function parseWindowsScopedProcessRows(raw: string): WindowsProcessRow[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(raw.trim(), 'base64').toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return null;
+  const seen = new Set<number>();
+  const rows: WindowsProcessRow[] = [];
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== 'object') return null;
+    const { p, pp, n, c, t } = entry as Record<string, unknown>;
+    if (typeof p !== 'number' || !Number.isSafeInteger(p) || p < 0 || p > 0xffffffff
+      || typeof pp !== 'number' || !Number.isSafeInteger(pp) || pp < 0 || pp > 0xffffffff || seen.has(p)) return null;
+    // CreationDate 缺失（系统进程偶见）→ null；存在但形状/范围非法 → 整表不可信（同 process-identity）
+    if (t !== null && (typeof t !== 'string' || !/^[1-9]\d{0,18}$/.test(t) || BigInt(t) > 3155378975999999999n)) return null;
+    seen.add(p);
+    rows.push({
+      pid: p, ppid: pp,
+      name: typeof n === 'string' && n ? n : null,
+      commandLine: typeof c === 'string' && c ? c : null,
+      creationTicks: t === null ? null : BigInt(t),
+    });
+  }
+  return rows;
+}
+
+/**
+ * Windows 作用域根进程识别与后代闭包（纯函数，任意平台可用 fixture 单测）。
+ * - 根：CommandLine 含构建专属目录 scopeDir = dirname(home)（epoch 目录或 legacy
+ *   buildRoot），后接路径分隔符/引号/空白/行尾（防前缀误匹配：e1≠e10、b1≠b10）；
+ *   大小写不敏感、`/` 与 `\` 等价。仅 shell 命令里随口提到路径的无关进程在
+ *   POSIX 侧靠精确 env 标签排除；Windows 无 env 可读，CommandLine 锚点是唯一
+ *   可证线索，与任务书 P3.1 口径一致。home 的原路径与 realpath 两种形式都作
+ *   锚点（8.3 短名/长名、junction 目标等价：应用可能以任一形式启动 Pi）。
+ * - 后代：沿 ParentProcessId 闭包，但子进程出生必须不早于当前占住该 PID 的
+ *   父进程——Windows 保留已退出进程的父 PID 且 PID 复用积极，更早出生的
+ *   "子进程" 其真实父进程是该 PID 的前任占用者，归属不可证 → 不纳入（绝不误杀）。
+ * - 不可读 CommandLine 的 Pi/Node 形运行时无法排除（可能是隐藏 argv 的残留）
+ *   → 与 POSIX 一致 fail-closed 返回 null。排除扫描自身（selfPid）。
+ */
+export function parseWindowsScopedProcesses(rows: readonly WindowsProcessRow[], homes: readonly string[], selfPid: number): ScopedProcess[] | null {
+  const scopes = [...new Set(homes.flatMap(home => {
+    const variants = [home];
+    try { const real = fs.realpathSync.native(home); if (real !== home) variants.push(real); } catch { /* 不存在：按原路径归一 */ }
+    return variants.map(dir => normalizeWindowsPath(path.win32.dirname(dir)));
+  }))].filter(scope => scope.length > 3); // 裸盘符根不是构建专属目录
+  const scopePatterns = scopes.map(scope => new RegExp(`${escape(scope)}(?=[\\\\"'\\s]|$)`));
+  const lineOf = new Map<number, string>();
+  for (const row of rows) if (row.commandLine) lineOf.set(row.pid, row.commandLine.toLowerCase().replace(/\//g, '\\'));
+  const rowOf = new Map(rows.map(row => [row.pid, row]));
+  const ours = new Set<number>();
+  for (const row of rows) {
+    if (row.pid === selfPid) continue;
+    const line = lineOf.get(row.pid);
+    if (line !== undefined && scopePatterns.some(pattern => pattern.test(line))) ours.add(row.pid);
+  }
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const row of rows) {
+      if (ours.has(row.pid) || row.pid === selfPid || !ours.has(row.ppid)) continue;
+      const parent = rowOf.get(row.ppid)!;
+      if (row.creationTicks === null || parent.creationTicks === null || row.creationTicks < parent.creationTicks) continue;
+      ours.add(row.pid); changed = true;
+    }
+  }
+  for (const row of rows) {
+    if (ours.has(row.pid) || row.pid === selfPid || row.commandLine || !WINDOWS_RUNTIME_NAME.test(row.name ?? '')) continue;
+    return null;
+  }
+  return rows.filter(row => ours.has(row.pid)).map(({ pid, ppid }) => ({ pid, ppid, uid: 0 }));
+}
+
+async function scanWindowsScopedProcesses(homes: readonly string[]): Promise<ScopedProcess[] | null> {
+  const raw = await new Promise<string | null>(resolve => {
+    const powerShell = path.win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    execFile(powerShell, ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_SCOPED_PROCESS_TABLE],
+      { encoding: 'utf8', timeout: 20_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
+      (error, stdout) => resolve(error ? null : stdout));
+  });
+  if (raw === null) return null;
+  const rows = parseWindowsScopedProcessRows(raw);
+  if (rows === null) return null;
+  // Windows Win32_Process.CommandLine 读取目标进程用户态 PEB：正在退出瞬态的
+  // node/pi 进程可能已被枚举但 PEB 已销毁（commandLine=null）。与 POSIX 侧
+  // opaqueRuntimes 对齐：仅当该进程此刻已确证 ESRCH 退出才剔除瞬态尸体；仍存活或
+  // EPERM 不可读则保留交由 parseWindowsScopedProcesses fail-closed 返回 null。
+  const liveRows = rows.filter((row) => {
+    if (row.pid === process.pid || row.commandLine || !WINDOWS_RUNTIME_NAME.test(row.name ?? '')) return true;
+    try {
+      process.kill(row.pid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+    }
+  });
+  return parseWindowsScopedProcesses(liveRows, homes, process.pid);
+}
+
+/** 本机构建作用域进程扫描：linux/macOS 走 ps（env 标签 + cwd），Windows 走
+ * Win32_Process CommandLine 锚点；不可用 → null（fail-closed，不猜测）。 */
 export async function scanScopedProcesses(homes: readonly string[]): Promise<ScopedProcess[] | null> {
+  if (process.platform === 'win32') return scanWindowsScopedProcesses(homes);
   if (process.platform !== 'darwin' && process.platform !== 'linux') return null;
   const raw = await new Promise<string | null>(resolve => {
     const args = process.platform === 'linux'
@@ -121,6 +270,9 @@ export async function recoverOrphanDispatches(input: {
   const sleep = deps.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
   let processes = await scan(input.homes);
   if (!processes) return { ...input.outcome, note: `${input.outcome.note}；本机构建进程扫描不可用，自动恢复稍后重试` };
+  // 每个信号前 fresh 重采出生令牌（POSIX：内核 birth；Windows：CIM CreationDate
+  // `win32:<ticks>`，PID 复用积极故不可省）。Windows 上 process.kill 的 SIGTERM/
+  // SIGKILL 均为无条件终止，TERM→等待→KILL 序列退化为"终止→等待→复核"。
   const identities = await birth(processes.map(row => row.pid));
   for (const value of ['SIGTERM', 'SIGKILL'] as const) {
     for (const row of processes) {

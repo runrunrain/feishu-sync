@@ -36,10 +36,12 @@
 import type {
   BuildRunSpec,
   CancelResult,
+  RateLimitCooldownState,
   RuntimeBinding,
   RuntimeEvent,
   TerminationOutcome,
 } from '../agent/build-runtime/contracts.js';
+import { RATE_LIMIT_COOLDOWN } from '../agent/build-runtime/contracts.js';
 import type {
   LeaderActorRecord,
   LeaderRunCheckpointState,
@@ -80,6 +82,8 @@ export interface LeaderSupervisorCallbacks {
   restoreTaskObservations?: (binding: RuntimeBinding | null, actors: LeaderActorRecord[]) => void;
   /** A2 派发准入：actors 变化（创建/续接/终态/换代）后通知宿主刷新在途快照。 */
   dispatchStateChanged?: () => void;
+  /** P3.2：连续子任务失败触发/升级退避冷却时通知宿主（写审计事件；可选）。 */
+  noteRateLimitCooldown?: (state: RateLimitCooldownState, message: string) => void;
   /** 成果账本快照计数（进度 DTO 汇总；真相在 BuildActorStore）。 */
   actorSnapshot: () => { acceptedDocumentCount: number; openBlockingCount: number; activeAssignments: number };
   /** 检查点导出钩子（同步 actorStore 全量载荷进检查点；可选）。 */
@@ -188,6 +192,12 @@ export class BuildLeaderSupervisor {
   private credentialsRevoked = false;
   private readonly idleGraceMs: number;
   private readonly idleTickMs: number;
+  /** P3.2 退避冷却状态（进程内；不进检查点——换代/恢复即重新计数）。 */
+  private consecutiveTaskFailures = 0;
+  private cooldownUntilMs: number | null = null;
+  private cooldownBackoffMs = 0;
+  /** 已提示过的退避档位：同一档位内继续失败只记日志，不重复 nudge Leader。 */
+  private notifiedCooldownBackoffMs = 0;
 
   private readonly resumeReconcileTimeoutMs: number;
 
@@ -241,6 +251,7 @@ export class BuildLeaderSupervisor {
       tasks: projectLeaderTasks(this.state.binding, this.state.actors),
       rounds: { started: this.roundsStarted, ended: this.roundsEnded },
       idle: { remindedAt: this.state.idleRemindedAt, lastActivityAt: new Date(this.lastActivityAt).toISOString() },
+      rateLimitCooldown: this.rateLimitCooldownSnapshot(),
       publishRequest: this.state.publishRequest,
       processTermination: terminationSummary,
       summary: {
@@ -643,6 +654,16 @@ export class BuildLeaderSupervisor {
         }
         this.cb.dispatchStateChanged?.();
         const terminal = status === 'done' || status === 'failed' || status === 'error' || status === 'cancelled' || status === 'interrupted';
+        // P3.2：失败终态计入连续失败；成功终态（done）与真实推进（成果/审查/交接事件）
+        // 清零。桥接身份触达（actor_pending，宿主转 task_activity 且 kind 标注）
+        // 不算推进——限流退出的子任务同样会先触达 tools/list。
+        // F05（W5）：cancelled / interrupted / blocked 不是推进信号——它们多由 Leader 主动
+        // 收回或限流退避引发，若清零会让冷却窗口在连续失败期间被反复重置。
+        if (event.type === 'task_state' && (status === 'failed' || status === 'error')) {
+          this.trackTaskSignal('failed');
+        } else if ((event.type === 'task_state' && status === 'done') || (event.type === 'task_activity' && payload.kind !== 'actor_pending')) {
+          this.trackTaskSignal('progress');
+        }
         return { critical: terminal, outcome: null };
       }
       case 'publish_window_opened': {
@@ -736,6 +757,60 @@ export class BuildLeaderSupervisor {
 
   /** 空闲判定（设计 §5.4）：无运行轮次 + 已知子任务都已收到完成通知 +
    * 桥接无活动，持续超过宽限。首次只提醒一次；再次空闲 → leader_idle。 */
+  /** P3.2：退避冷却快照（进度 DTO；到期后 active=false 但保留最近截止供诊断）。 */
+  private rateLimitCooldownSnapshot(): RateLimitCooldownState {
+    const active = this.cooldownUntilMs !== null && this.cooldownUntilMs > Date.now();
+    return {
+      active,
+      consecutiveFailures: this.consecutiveTaskFailures,
+      cooldownUntil: this.cooldownUntilMs === null ? null : new Date(this.cooldownUntilMs).toISOString(),
+      backoffMs: this.cooldownBackoffMs,
+    };
+  }
+
+  /**
+   * P3.2：子任务失败/推进信号 → 退避冷却状态机（只观测与提示，不改任何准入）。
+   * 连续失败 ≥ RATE_LIMIT_COOLDOWN.threshold 激活冷却，档位随连续失败次数升到
+   * scheduleMs 末项封顶；每升一档提示 Leader 一次（日志 + 宿主审计事件 + nudge），
+   * 同档继续失败只记日志；任一成功/推进即清零。
+   */
+  private trackTaskSignal(kind: 'failed' | 'progress'): void {
+    if (kind === 'progress') {
+      if (this.consecutiveTaskFailures > 0 || this.cooldownUntilMs !== null) {
+        this.cb.log('info', '子任务正常推进/成功结算，连续失败计数与退避冷却已清零');
+      }
+      this.consecutiveTaskFailures = 0;
+      this.cooldownUntilMs = null;
+      this.cooldownBackoffMs = 0;
+      this.notifiedCooldownBackoffMs = 0;
+      return;
+    }
+    this.consecutiveTaskFailures += 1;
+    if (this.consecutiveTaskFailures < RATE_LIMIT_COOLDOWN.threshold) return;
+    const step = this.consecutiveTaskFailures - RATE_LIMIT_COOLDOWN.threshold;
+    const backoffMs = RATE_LIMIT_COOLDOWN.scheduleMs[Math.min(step, RATE_LIMIT_COOLDOWN.scheduleMs.length - 1)];
+    this.cooldownBackoffMs = backoffMs;
+    this.cooldownUntilMs = Date.now() + backoffMs;
+    const snapshot = this.rateLimitCooldownSnapshot();
+    if (backoffMs <= this.notifiedCooldownBackoffMs) {
+      this.cb.log('warn', `限流冷却延续：连续失败 ${this.consecutiveTaskFailures} 次，冷却至 ${snapshot.cooldownUntil}`);
+      return;
+    }
+    this.notifiedCooldownBackoffMs = backoffMs;
+    const message = `检测到连续 ${this.consecutiveTaskFailures} 个子任务以失败终态结束且期间无子任务成功（疑似模型接口限流或启动期失败），已进入 ${Math.round(backoffMs / 1000)}s 退避冷却（至 ${snapshot.cooldownUntil}）。请暂缓密集派发新任务；冷却结束后先小批量重试，优先复用已建会话的 task_resume，仍失败请保存检查点并报告原因。`;
+    this.cb.log('warn', message);
+    try {
+      this.cb.noteRateLimitCooldown?.(snapshot, message);
+    } catch (error) {
+      this.cb.log('warn', `退避冷却审计事件写入失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+    // 提示 Leader（可失败；轮次进行中为 followUp，空闲时触发一轮——空闲宽限计时
+    // 随之重置，不影响 leader_idle 执法口径）
+    void this.cb.nudge(this.activeBinding, message).catch((error) => {
+      this.cb.log('warn', `退避冷却提示注入失败：${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+
   private evaluateIdle(): LeaderRunOutcome | null {
     if (this.roundActive) return null;
     // F09：旧 epoch 任务仅作历史——不参与当前活跃判定（否则 rebuild 后
@@ -747,7 +822,11 @@ export class BuildLeaderSupervisor {
     if (Date.now() - this.lastActivityAt < this.idleGraceMs) return null;
     if (!this.state.idleRemindedAt) {
       this.state.idleRemindedAt = new Date().toISOString();
-      const message = '构建尚未完成，当前没有运行中的轮次，已知子任务均已收到完成通知。请查看 build_checkpoint(action=status) 和 build_issues_list，处理仍未解决的阻断项。候选与发布条件均未变化时，勿重复提交被拒的发布申请。阻断解除后可申请发布；无法继续时保存检查点并报告原因。';
+      const cooldown = this.rateLimitCooldownSnapshot();
+      const cooldownNote = cooldown.active
+        ? `当前处于子任务连续失败退避冷却（连续失败 ${cooldown.consecutiveFailures} 次，至 ${cooldown.cooldownUntil}）：请暂缓密集派发，冷却结束后先小批量重试并优先复用已建会话的 task_resume。`
+        : '';
+      const message = `${cooldownNote}构建尚未完成，当前没有运行中的轮次，已知子任务均已收到完成通知。请查看 build_checkpoint(action=status) 和 build_issues_list，处理仍未解决的阻断项。候选与发布条件均未变化时，勿重复提交被拒的发布申请。阻断解除后可申请发布；无法继续时保存检查点并报告原因。`;
       this.lastActivityAt = Date.now();
       void this.cb.nudge(this.activeBinding, message).catch((error) => {
         this.cb.log('warn', `Leader 收口轮次失败：${error instanceof Error ? error.message : String(error)}`);

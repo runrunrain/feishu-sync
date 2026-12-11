@@ -36,13 +36,14 @@ import {
   blockingIssueTargetPath,
   collectAuthorityValidatedReports,
   currentPathCandidateBinding,
+  explainUnclosedBlockingIssues,
   passReviewClosureForIssues,
   resolveCurrentReviewDependencies,
   reviewSubjectDigest,
   scopedKnowledgeDeclarationHash,
   standardReviewSubjectResolver,
 } from '../src/kb/review-authority.js';
-import type { ReviewReceipt } from '../src/kb/build-actors.js';
+import type { IssueListRecord, ReviewReceipt } from '../src/kb/build-actors.js';
 import { computeSnapshotHash } from '../src/kb/build-orchestration.js';
 
 const RULES_V1 = 'a'.repeat(64);
@@ -721,5 +722,123 @@ describe('WP-B1 关闭证据纯函数', () => {
     expect(blockingIssueTargetPath({ draftLocation: '某节' }, multi)).toBeNull();
     expect(blockingIssueTargetPath({ draftLocation: 'docs/a.md' }, undefined)).toBeNull();
     expect(blockingIssueTargetPath({ draftLocation: 'docs/a.md' }, [])).toBeNull();
+  });
+});
+
+describe('W4b：explainUnclosedBlockingIssues 未关闭原因诊断（纯函数，不改门禁口径）', () => {
+  const roots: string[] = [];
+  afterAll(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
+
+  /** 单路径 staging + 直连 store；回执经 store.listReviews() 取得，保证诊断与
+   * openBlockingIssues 看到同一份输入（fixture 形状同复审 R2 直连用例）。 */
+  function fixture() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w4b-unclosed-')); roots.push(root);
+    const stagingRoot = path.join(root, '.staging/b_w4b');
+    fs.mkdirSync(path.join(stagingRoot, 'reviews'), { recursive: true });
+    fs.mkdirSync(path.join(stagingRoot, 'docs'), { recursive: true });
+    const docContent = '# 标题\n\n正文。\n';
+    fs.writeFileSync(path.join(stagingRoot, 'docs/a.md'), docContent);
+    const draft: Record<string, any> = { schemaVersion: 1, buildId: 'b_w4b', docs: { 'a.md': {} },
+      clientKeys: {}, evidenceKeys: {}, objects: [], presentations: [], relations: [],
+      evidence: [], calls: {}, coverage: [] };
+    fs.writeFileSync(path.join(stagingRoot, 'knowledge-draft.json'), JSON.stringify(draft));
+    const sourceRefs = ['src'];
+    const declarationHash = scopedKnowledgeDeclarationHash(draft as never, ['a.md'], sourceRefs);
+    const store = new BuildActorStore({ buildId: 'b_w4b', stagingRoot, generation: 1 });
+    /** 登记一份 pass 报告 + 回执；缺省精确绑定当前候选且为完整复核。 */
+    const pass = (opts: { unit: string; reportId: string; docHash?: string; declarationHash?: string;
+      uncheckedScope?: string[]; checkedDimensions?: string[] }): ReviewReceipt => {
+      fs.writeFileSync(path.join(stagingRoot, `reviews/${opts.unit}.json`), JSON.stringify({
+        reportId: opts.reportId, buildId: 'b_w4b', draftHash: 'candidate',
+        coverage: { draftHashes: ['candidate'], sourceRefs },
+        checkedDimensions: opts.checkedDimensions ?? ['事实与数值'],
+        issues: [], uncheckedScope: opts.uncheckedScope ?? [], conclusion: 'pass', serverVersionTag: 'kb-review/1' }));
+      return store.recordReview({ reviewerTaskId: `task-${opts.unit}`, draftHash: 'candidate', scopePaths: ['a.md'],
+        dependencyHashes: { 'doc:a.md': opts.docHash ?? contentResourceHash(docContent),
+          'knowledge-declaration': opts.declarationHash ?? declarationHash, 'declaration-scope': 'document-v2',
+          'source-snapshot': 'snapshot', 'workflow-rules': 'rules' },
+        ruleVersion: 'kb-review/1', reportUnitId: opts.unit, reportId: opts.reportId, issues: [], verdict: 'pass' });
+    };
+    const issue = (overrides: Partial<IssueListRecord['issues'][number]> = {}): IssueListRecord['issues'][number] => ({
+      issueKey: 'w4b-issue', severity: 'blocking', targetPath: 'a.md', draftLocation: 'a.md 怒气节',
+      sourceLocation: 'src', description: '问题', fromReviewId: null, ...overrides });
+    const explain = (issues: IssueListRecord['issues'], gatePolicy: IssueListRecord['gatePolicy'] = 'standard',
+      receipts: ReviewReceipt[] = store.listReviews()) =>
+      explainUnclosedBlockingIssues({ stagingRoot, gatePolicy, receipts, issues });
+    const oldBinding = { docHash: contentResourceHash('# 旧正文\n'), declarationHash: 'old-declaration' };
+    return { stagingRoot, store, pass, issue, explain, oldBinding };
+  }
+
+  it('分支 1：起始候选已漂移但没有有效 pass 覆盖路径 → no_pass_review_after_origin', () => {
+    const f = fixture();
+    const issue = f.issue({ originBinding: f.oldBinding });
+    expect(f.explain([issue])[0]).toMatchObject({ issueKey: 'w4b-issue', targetPath: 'a.md',
+      reason: 'no_pass_review_after_origin', passReviewIds: [] });
+    f.store.recordIssueList({ summary: null, gatePolicy: 'standard', issues: [issue] });
+    expect(f.store.openBlockingIssues()).toBe(1);
+    // 覆盖路径但已失效（作者修订后 stale）的回执不算 pass
+    const g = fixture();
+    const stale = g.pass({ unit: 'stale', reportId: 'kr-stale' });
+    expect(g.explain([g.issue({ originBinding: g.oldBinding })], 'standard',
+      [{ ...stale, status: 'stale', staleReason: 'author_revision' }])[0])
+      .toMatchObject({ reason: 'no_pass_review_after_origin', detail: expect.stringContaining('1 份覆盖该路径的回执已失效') });
+    // 报告文件被删除/覆盖的 pass 回执同样不构成关闭证据
+    const h = fixture();
+    h.pass({ unit: 'orphan', reportId: 'kr-orphan' });
+    fs.rmSync(path.join(h.stagingRoot, 'reviews/orphan.json'));
+    expect(h.explain([h.issue({ originBinding: h.oldBinding })])[0]).toMatchObject({ reason: 'no_pass_review_after_origin',
+      detail: expect.stringContaining('报告文件绑定不一致') });
+  });
+
+  it('分支 2：登记以来正文与声明未变（同候选 pass 不能关闭）→ candidate_unchanged_since_issue', () => {
+    const f = fixture();
+    const issue = f.issue({ originBinding: currentPathCandidateBinding(f.stagingRoot, 'a.md') });
+    f.pass({ unit: 'same', reportId: 'kr-same' });
+    expect(f.explain([issue])[0]).toMatchObject({ reason: 'candidate_unchanged_since_issue', passReviewIds: [],
+      detail: expect.stringContaining('originBinding') });
+    // 无起始绑定信息的旧清单问题：无法证明漂移，同样归入未变
+    expect(f.explain([f.issue()])[0]).toMatchObject({ reason: 'candidate_unchanged_since_issue',
+      detail: expect.stringContaining('无起始候选绑定') });
+    f.store.recordIssueList({ summary: null, gatePolicy: 'standard', issues: [issue] });
+    expect(f.store.openBlockingIssues()).toBe(1);
+  });
+
+  it('分支 3：有覆盖路径的 pass 但绑定旧候选（正文/声明已变）→ pass_review_stale_for_current_candidate', () => {
+    const f = fixture();
+    const issue = f.issue({ originBinding: f.oldBinding });
+    f.pass({ unit: 'doc-old', reportId: 'kr-doc-old', docHash: contentResourceHash('# 旧正文\n') });
+    f.pass({ unit: 'decl-old', reportId: 'kr-decl-old', declarationHash: 'old-declaration' });
+    expect(f.explain([issue])[0]).toMatchObject({ reason: 'pass_review_stale_for_current_candidate',
+      passReviewIds: ['kr-doc-old', 'kr-decl-old'], detail: expect.stringContaining('1 份正文已变、1 份声明已变') });
+    f.store.recordIssueList({ summary: null, gatePolicy: 'standard', issues: [issue] });
+    expect(f.store.openBlockingIssues()).toBe(1);
+  });
+
+  it('分支 4：pass 精确绑定当前候选但 uncheckedScope 非空 / checkedDimensions 为空 → pass_review_unchecked_scope_non_empty', () => {
+    const f = fixture();
+    const issue = f.issue({ originBinding: f.oldBinding });
+    f.pass({ unit: 'partial', reportId: 'kr-partial', uncheckedScope: ['除 a.md 怒气节外均未核'] });
+    f.pass({ unit: 'empty-dims', reportId: 'kr-empty-dims', checkedDimensions: [] });
+    expect(f.explain([issue])[0]).toMatchObject({ reason: 'pass_review_unchecked_scope_non_empty',
+      detail: expect.stringContaining('kr-partial, kr-empty-dims') });
+    f.store.recordIssueList({ summary: null, gatePolicy: 'standard', issues: [issue] });
+    expect(f.store.openBlockingIssues()).toBe(1);
+    // 对照：补一份 uncheckedScope 为空的完整 pass → 诊断与门禁计数一致地转为已关闭
+    f.pass({ unit: 'complete', reportId: 'kr-complete' });
+    expect(f.explain([issue])[0].reason).toBe('closed_by_pass_review');
+    expect(f.store.openBlockingIssues()).toBe(0);
+  });
+
+  it('构造上不可关闭：严格模式清单、无法归属路径、清单为空 → closure_not_eligible / 空结果', () => {
+    const f = fixture();
+    const issue = f.issue({ originBinding: f.oldBinding });
+    f.pass({ unit: 'complete', reportId: 'kr-complete' });
+    expect(f.explain([issue], 'strict')[0]).toMatchObject({ reason: 'closure_not_eligible',
+      detail: expect.stringContaining('strict') });
+    f.store.recordIssueList({ summary: null, gatePolicy: 'strict', issues: [issue] });
+    expect(f.store.openBlockingIssues()).toBe(1);
+    expect(f.explain([f.issue({ targetPath: null, draftLocation: null })])[0].reason).toBe('closure_not_eligible');
+    // suggestion 问题不在诊断范围；空清单返回空数组
+    expect(f.explain([f.issue({ severity: 'suggestion' })])).toEqual([]);
   });
 });

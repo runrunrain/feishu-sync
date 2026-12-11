@@ -6,7 +6,7 @@
  * LocalMapStore / 路由层共享。
  */
 
-import type { BuildRunSpec, RuntimeBinding, TerminationOutcome } from '../agent/build-runtime/contracts.js';
+import type { BuildRunSpec, RateLimitCooldownState, RuntimeBinding, TerminationOutcome } from '../agent/build-runtime/contracts.js';
 import type { BuildActorCheckpointPayload } from '../kb/build-actors.js';
 
 // ============================================================================
@@ -109,7 +109,8 @@ export interface StandardKbConfig {
    * 4000..400000；缺省 40000（ConfigManager 归一保证存在；越界钳制到边界）。
    * full 模式单元字数上限 = 该值 ×3（U44）。 */
   buildBatchWordBudget: number;
-  /** 全部文本构建任务共享的并发上限，1..6，默认 2。 */
+  /** 全部文本构建任务共享的并发上限，1..6，默认 DEFAULT_BUILD_CONCURRENCY（W2 P2.1：2→4；
+   * A2 保留槽弹性化后同模型单池仍由 admissionPools 封顶，不会因并发上调而挤占审查槽）。 */
   buildConcurrency: number;
   /** B案 §3/§8：角色模型配置（撰写/审查必选，整合缺省跟随撰写，规划者
    * 缺省关闭）。additive 可选：旧配置无此字段 → 跟随活跃预设。 */
@@ -174,9 +175,12 @@ export function resolveEvidenceBudgetBytes(config: Pick<StandardKbConfig, 'evide
   return Math.min(EVIDENCE_BUDGET_MAX_BYTES, Math.max(EVIDENCE_BUDGET_MIN_BYTES, Math.floor(value)));
 }
 
+/** 文本构建并发缺省（kb-build-optimization-v2 P2.1：2→4；config-manager 与进程池回退值同源）。 */
+export const DEFAULT_BUILD_CONCURRENCY = 4;
+
 export function resolveBuildConcurrency(config: Partial<Pick<StandardKbConfig, 'buildConcurrency'>>): number {
   const value = config.buildConcurrency;
-  return typeof value === 'number' && Number.isFinite(value) ? Math.min(6, Math.max(1, Math.floor(value))) : 2;
+  return typeof value === 'number' && Number.isFinite(value) ? Math.min(6, Math.max(1, Math.floor(value))) : DEFAULT_BUILD_CONCURRENCY;
 }
 
 export const DEFAULT_AGENT_MODEL_CONFIG: AgentModelConfig = {
@@ -227,7 +231,7 @@ export function buildDefaultStandardKbConfig(dataRoot: string): StandardKbConfig
     buildBatchWordBudget: 40_000,
     promptTimeoutMinutes: 15,
     buildTimeoutMinutes: 180,
-    buildConcurrency: 2,
+    buildConcurrency: DEFAULT_BUILD_CONCURRENCY,
     buildRoles: {
       writer: { modelPresetId: '' },
       reviewer: { modelPresetId: '' },
@@ -704,6 +708,8 @@ export interface LeaderRunProgressDto {
   }>;
   rounds: { started: number; ended: number } | null;
   idle: { remindedAt: string | null; lastActivityAt: string | null };
+  /** P3.2：连续子任务失败退避冷却（≥3 次无成功 → 15s→30s→60s，成功即清零）；旧监督器/旧检查点无此字段。 */
+  rateLimitCooldown?: RateLimitCooldownState;
   publishRequest: LeaderPublishRequestSnapshot | null;
   /**
    * F10：进程终止对账安全摘要（不含个体合令牌等细节）。unconfirmed 时

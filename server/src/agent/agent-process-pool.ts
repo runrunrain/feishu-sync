@@ -35,6 +35,7 @@
  */
 
 import { PiRpcProcess } from './pi-rpc-process.js';
+import { DEFAULT_BUILD_CONCURRENCY } from '../types/agent-knowledge.js';
 
 interface PoolEntry {
   process: PiRpcProcess;
@@ -143,7 +144,7 @@ export class AgentProcessPool {
   constructor(options: { maxConcurrentProcesses?: number; idleTimeoutMinutes?: number; buildConcurrency?: number } = {}) {
     this.maxProcesses = this.clampMax(options.maxConcurrentProcesses ?? 3);
     this.idleTimeoutMs = Math.max(1, options.idleTimeoutMinutes ?? 10) * 60_000;
-    this.buildCapacityValue = this.clampBuildCapacity(options.buildConcurrency ?? 2);
+    this.buildCapacityValue = this.clampBuildCapacity(options.buildConcurrency ?? DEFAULT_BUILD_CONCURRENCY);
   }
 
   /** U9：上限 1..6（默认 3；设计 §4.7 M = clamp(maxConcurrentProcesses,1,6)）。 */

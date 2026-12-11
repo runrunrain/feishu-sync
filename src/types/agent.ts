@@ -569,6 +569,8 @@ export interface KbLeaderRunProgressDto {
   rounds: { started: number | null; ended: number | null } | null;
   /** 空闲宽限：提醒已发时间与最近活动时间。 */
   idle: { remindedAt: string | null; lastActivityAt: string | null };
+  /** P3.2（kb-build-optimization-v2）：连续子任务失败退避冷却（≥3 次无成功 → 15s→30s→60s，成功即清零）；旧后端无此字段。 */
+  rateLimitCooldown?: { active: boolean; consecutiveFailures: number; cooldownUntil: string | null; backoffMs: number };
   /** 最近一次发布申请。 */
   publishRequest: KbLeaderPublishRequestDto | null;
   /** 成果/问题/用量汇总（无可靠来源=null，不虚构）。 */

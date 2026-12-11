@@ -277,6 +277,59 @@ function readDispatchInflightSnapshot(guard) {
   }
 }
 
+/**
+ * P0.4b 死句柄探针（kb-build-optimization-v2）：纯只读 <homeDir>/amagi/v2-store，
+ * 判定 task_resume 的 handle 是否还有可续接会话（设计见 dispatch-guard.guardTaskResume）。
+ * 返回 { ok:true } = 不拦截；{ ok:false, reason } = 拦截并给出改派路径。
+ * 不拦截（兼容旧版 amagi/全新 home/歧义）：homeDir 缺失、v2-store 不存在或不可读、
+ * handle 非法、目录名前缀歧义（交 amagi 自身 ambiguous-handle 拒绝）、current.json
+ * 不可读或状态未知、handle 命中某任务 sessionId 前缀。
+ * 拦截：按目录名精确或唯一前缀（≥8 字符，镜像 amagi resolveStoredTaskHandle）均匹配
+ * 不到任务目录；或匹配到的 current.json execution === 'error' 且既无 sessionId 也无
+ * sessionFile（启动阶段即失败，amagi 准入 resumeAdmissionCodeOf 同样判无会话）。
+ */
+export function checkResumableHandleInV2Store(homeDir, handle) {
+  if (typeof homeDir !== 'string' || !homeDir || typeof handle !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(handle)) return { ok: true };
+  const storeRoot = path.join(homeDir, 'amagi', 'v2-store');
+  let names;
+  try {
+    names = fs.readdirSync(storeRoot);
+  } catch {
+    return { ok: true }; // 无 v2-store（旧版 amagi/全新 home）或不可读：不拦截
+  }
+  const lower = handle.toLowerCase();
+  const exact = names.find((name) => name === handle);
+  const matches = exact ? [exact] : handle.length >= 8 ? names.filter((name) => name.toLowerCase().startsWith(lower)) : [];
+  const readCurrent = (name) => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(storeRoot, name, 'current.json'), 'utf-8'));
+    } catch {
+      return null;
+    }
+  };
+  if (matches.length === 1) {
+    const current = readCurrent(matches[0]);
+    if (!current || typeof current !== 'object') return { ok: true };
+    const execution = typeof current.execution === 'string' ? current.execution : '';
+    const hasSession = (typeof current.sessionId === 'string' && current.sessionId.length > 0)
+      || (typeof current.sessionFile === 'string' && current.sessionFile.length > 0);
+    if (execution === 'error' && !hasSession) {
+      return { ok: false, reason: `v2-store 任务 ${matches[0]} execution=error 且无 sessionId/sessionFile` };
+    }
+    return { ok: true };
+  }
+  if (matches.length > 1) return { ok: true }; // 歧义：amagi 自身以 ambiguous-handle 拒绝
+  // 无目录命中：只有 taskId 形态（十六进制/连字符，UUID 形）才判定为死句柄；
+  // sessionId 前缀可能在任一 current.json 中命中，需逐条只读核对。
+  if (!/^[0-9a-fA-F-]{8,64}$/.test(handle)) return { ok: true };
+  for (const name of names) {
+    const current = readCurrent(name);
+    const sid = current && typeof current === 'object' && typeof current.sessionId === 'string' ? current.sessionId.toLowerCase() : '';
+    if (sid && sid.startsWith(lower)) return { ok: true };
+  }
+  return { ok: false, reason: `v2-store（${storeRoot}）无句柄 ${handle} 对应的任务目录` };
+}
+
 /** 运行事件：单行 JSON 写 stderr（宿主采集）；审计体为运行时 DispatchGuardAudit，不含任务正文。 */
 function logBuildGuardEvent(event, payload) {
   console.error(`[feishu-sync-agent][build-guard] ${JSON.stringify({ ts: new Date().toISOString(), event, ...payload })}`);
@@ -318,7 +371,10 @@ export default async function feishuSyncAgentExtension(/** @type {ExtensionAPI} 
     if (!startupVerdict.ok) {
       throw new Error(`构建 agentDir 运行期完整性核验失败，拒绝启动 Leader：${startupVerdict.issues.join('；')}`);
     }
-    buildSpec = { tools: envelope.tools, guard: envelope.guard, guardApi, integrityApi, verifyIntegrity };
+    buildSpec = {
+      tools: envelope.tools, guard: envelope.guard, guardApi, integrityApi, verifyIntegrity,
+      checkResumableHandle: (handle) => checkResumableHandleInV2Store(integrityRefs.homeDir, handle),
+    };
     if (process.env.FEISHU_SYNC_AGENT_EXTERNAL_PLUGINS === '1') {
       log('build mode: 忽略 FEISHU_SYNC_AGENT_EXTERNAL_PLUGINS 开关（构建只认冻结白名单，不放行外部插件全部工具）');
     }
@@ -466,6 +522,7 @@ export default async function feishuSyncAgentExtension(/** @type {ExtensionAPI} 
           })
           : buildSpec.guardApi.guardTaskResume(buildSpec.guard, input, {
             inflight: readDispatchInflightSnapshot(buildSpec.guard),
+            checkResumableHandle: buildSpec.checkResumableHandle,
           });
         if (decision.decision === 'block') {
           logBuildGuardEvent('guard_blocked', { tool: name, code: decision.code, reason: decision.message, audit: decision.audit });

@@ -435,23 +435,34 @@ interface PidClaim {
   ledger?: ProcessLedgerEntry;
 }
 
-/** 旧 Windows 锚点缺出生令牌。只有同一次原生 JSON 运行已登记退出，
- * 且当前占用者在退出记录之后出生，才排除该旧 PID。 */
-function windowsOccupantStartedAfterExit(homeDir: string, anchor: AnchorRun, creationTicks: bigint): boolean {
+/**
+ * 原生 JSON 运行登记的退出时刻（v2-store current.json：同 backendRunId、
+ * processState=exited、exitedAt ≥ max(锚点 at, startedAt)）换算为 CIM ticks，
+ * 上取整到退出记录所在毫秒之后（Unix ms 精度低于 ticks，留整毫秒余量）。
+ * 记录缺失/不匹配/形状非法 → undefined（不能据此排除任何进程）。
+ */
+function windowsRecordedExitTicks(homeDir: string, anchor: AnchorRun): bigint | undefined {
   const taskKey = anchor.taskId.replace(/[^a-zA-Z0-9_-]/g, '_');
-  if (!anchor.backendRunId || !/^[A-Za-z0-9_-]{1,64}$/.test(taskKey)) return false;
+  if (!anchor.backendRunId || !/^[A-Za-z0-9_-]{1,64}$/.test(taskKey)) return undefined;
   try {
     const current = JSON.parse(fs.readFileSync(path.join(homeDir, 'amagi', 'v2-store', taskKey, 'current.json'), 'utf-8'));
     if (current?.version !== 1 || current.taskId !== anchor.taskId || current.specId !== anchor.taskId
       || current.backend !== 'json' || current.backendRunId !== anchor.backendRunId || current.processState !== 'exited'
       || !Number.isSafeInteger(current.startedAt) || current.startedAt <= 0
-      || !Number.isSafeInteger(current.exitedAt) || current.exitedAt < Math.max(anchor.at, current.startedAt)) return false;
-    // Unix ms 精度低于 CIM ticks，留出整个退出记录所在的毫秒。
+      || !Number.isSafeInteger(current.exitedAt) || current.exitedAt < Math.max(anchor.at, current.startedAt)) return undefined;
     const exitTicks = 621355968000000000n + (BigInt(current.exitedAt) + 1n) * 10_000n;
-    return creationTicks >= exitTicks;
+    return exitTicks;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+/** 进程在原生退出记录之后出生（含余量）→ 不可能是该运行的后代。旧 Windows
+ * 锚点缺出生令牌时据此排除复用该 PID 的占用者；父 PID 残留对账据此排除
+ * 退出后才出生的"子进程"（其真实父进程是该 PID 的后续占用者，非本构建）。 */
+function windowsCreatedAfterRecordedExit(homeDir: string, anchor: AnchorRun, creationTicks: bigint): boolean {
+  const exitTicks = windowsRecordedExitTicks(homeDir, anchor);
+  return exitTicks !== undefined && creationTicks >= exitTicks;
 }
 
 /**
@@ -629,24 +640,36 @@ export async function reconcileResidualProcesses(
         if (expected && /^win32:[1-9]\d{0,18}$/.test(expected) && expected !== observed
           && BigInt(expected.slice('win32:'.length)) <= 3155378975999999999n) {
           windowsReusedClaims.set(claim, 'birth-token');
-        } else if (!expected && claim.anchor && windowsOccupantStartedAfterExit(input.homeDir, claim.anchor, ticks)) {
+        } else if (!expected && claim.anchor && windowsCreatedAfterRecordedExit(input.homeDir, claim.anchor, ticks)) {
           windowsReusedClaims.set(claim, 'none');
         }
       }
     }
-    // Windows 保留已退出进程的父 PID；即使父 PID 被复用，更早出生的子进程仍可能是遗留。
+    // Windows 保留已退出进程的父 PID。引用登记 pid 的进程只有在无法证明
+    // "不是本构建后代" 时才上报 unconfirmed；可排除的假阳性：
+    // (a) 登记 pid 现由出生令牌/退出记录证明的另一进程占用（全部声称均已判
+    //     复用），且该进程出生不早于当前占用者——PID 复用要求原进程先退出，
+    //     故其不早于占用者出生的"子进程"必然是占用者或其后继者的后代；
+    // (b) 原生 JSON 运行已登记退出，且该进程在退出记录之后出生（含余量）——
+    //     其真实父进程是退出后短暂占住该 PID 的其他进程，非本构建遗留。
+    // 出生时间缺失或任一声称无法排除 → 保留 unconfirmed（证明纪律不放宽）。
     for (const row of table) {
       const parentClaims = claimsByPid.get(row.ppid);
       if (!parentClaims) continue;
       const parentRow = rowOf.get(row.ppid);
-      if (parentRow && (!parentClaims.every((claim) => windowsReusedClaims.has(claim))
-        || (row.windowsCreationTicks !== undefined && parentRow.windowsCreationTicks !== undefined
-          && row.windowsCreationTicks > parentRow.windowsCreationTicks))) continue;
+      const childTicks = row.windowsCreationTicks;
+      if (childTicks !== undefined) {
+        if (parentRow && parentClaims.every((claim) => windowsReusedClaims.has(claim))
+          && parentRow.windowsCreationTicks !== undefined && childTicks >= parentRow.windowsCreationTicks) continue;
+        if (parentClaims.every((claim) => claim.anchor !== undefined
+          && windowsCreatedAfterRecordedExit(input.homeDir, claim.anchor, childTicks))) continue;
+      }
+      if (parentRow && !parentClaims.every((claim) => windowsReusedClaims.has(claim))) continue;
       const [parent] = parentClaims;
       findings.push({
         taskId: parent.anchor?.taskId ?? parent.ledger?.taskId ?? null,
         pid: row.pid, source: parent.source, verdict: 'unconfirmed', proof: 'none',
-        detail: `登记进程 pid=${row.ppid} 已退出或 PID 已复用，但仍有进程引用该父 PID，无法排除任务后代`,
+        detail: `登记进程 pid=${row.ppid} 已退出或 PID 已复用，但仍有不晚于其生命周期出生的进程引用该父 PID，无法排除任务后代`,
       });
     }
   }

@@ -473,3 +473,27 @@ export function validateBuildRunSpec(spec: BuildRunSpec): string[] {
   }
   return issues;
 }
+
+/**
+ * P3.2（kb-build-optimization-v2）连续子任务失败退避冷却。
+ * build-leader-supervisor 只观测 Leader RPC 完成通知：连续收到 ≥ threshold 个
+ * 子任务失败终态（error/failed）且期间无任何子任务成功结算或推进（done /
+ * artifact_* / review_submitted / handoff_submitted）即激活冷却；backoffMs 按
+ * 连续失败次数在 scheduleMs 中取值（封顶末项）；任一成功/推进即清零。
+ * 纯观测与提示：不改变任何权限、准入或子任务生命周期，也不暂停派发。
+ */
+export const RATE_LIMIT_COOLDOWN = {
+  threshold: 3,
+  scheduleMs: [15_000, 30_000, 60_000],
+} as const;
+
+export interface RateLimitCooldownState {
+  /** 冷却是否生效中（cooldownUntil 未到期）。 */
+  active: boolean;
+  /** 当前连续失败次数（任一成功/推进即归零）。 */
+  consecutiveFailures: number;
+  /** 最近一次冷却截止（ISO）；从未激活为 null（到期后保留供诊断，active=false）。 */
+  cooldownUntil: string | null;
+  /** 最近一次冷却时长（ms）；从未激活为 0。 */
+  backoffMs: number;
+}

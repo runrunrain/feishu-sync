@@ -123,6 +123,92 @@ export class AmagiPackageError extends Error {
   readonly code: string;
 }
 
+// ---------------------------------------------------------------------------
+// P0.3（kb-build-optimization-v2）：包内容哈希逐文件 BigInt Stat 指纹增量缓存
+// ---------------------------------------------------------------------------
+
+/** 单文件摘要缓存条目：BigInt Stat 指纹 + 文件字节 sha256（hex）。 */
+interface CachedFileDigest {
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  ino: bigint;
+  /** 读取时刻文件 mtime 已老于 PACKAGE_HASH_RECENT_WRITE_GUARD_NS；false 的条目永不作为命中源。 */
+  trusted: boolean;
+  digest: string;
+}
+
+/**
+ * 进程内缓存：realpath(packageRoot) → Map<relPosixPath, 条目>。
+ *
+ * 背景：verifyRuntimeIntegrity 在每次 task_submit/task_resume 前调 computePackageContentHash，
+ * 原实现同步 open/read 全部文件（实测 3,545 文件 ≈82MiB；Windows 实时杀软下每次
+ * open 读都可能触发扫描）。原算法是 Merkle 链——整包哈希 = SHA-256(依次拼接
+ * `rel\0size\0sha256(文件字节)\0`)，单文件摘要可按指纹复用，最终 contentHash 与
+ * 全量逐字节重算字节级恒等（install-record.json 与冻结包已持久化该值，输出不得改变）。
+ *
+ * 零放宽：
+ * - 仍完整 walk 目录树并对每个条目 lstatSync(bigint)：symlink / 非常规文件 /
+ *   maxFiles / maxTotalBytes 预算照常立即抛错；
+ * - 命中条件 = size/mtimeNs/ctimeNs/ino 四字段全部相等且条目 trusted——新增、删除、
+ *   重命名或任一字段变化立即走完整字节重算并更新缓存；任何写入（含 utimes 还原
+ *   mtime 的篡改）至少改变 mtime/ctime/size/ino 之一（ctime 用户态不可设置）；
+ * - trusted 防「同刻改写」盲区：Linux coarse clock（HZ 1–10ms）、HFS+（1s）、FAT（2s）
+ *   等文件系统时间戳粒度内两次同尺寸写入得到相同 mtime/ctime。若读取发生在写入后的
+ *   粒度窗口内，其后同刻的第二次写入无法与缓存区分——因此 mtime 距读取时刻不足
+ *   PACKAGE_HASH_RECENT_WRITE_GUARD_NS 的文件只读不信任（下次仍重读）；冻结包文件在
+ *   安装数秒后即全部可信，常态命中不读字节；
+ * - 抛错不更新缓存；缓存随 walk 结果修剪已删除文件；缓存的包根数量有界。
+ */
+const packageContentHashCache = new Map<string, Map<string, CachedFileDigest>>();
+const PACKAGE_HASH_CACHE_MAX_ROOTS = 8;
+/** 读取时刻距 mtime 至少这么久才信任摘要（取 2s 粒度文件系统的 2 倍，覆盖 FAT/HFS+/coarse clock）。 */
+export const PACKAGE_HASH_RECENT_WRITE_GUARD_NS = 4_000_000_000n;
+const cacheStats = { hits: 0, misses: 0, fileReads: 0 };
+
+/** 清空缓存（全部，或指定包根）；供冷测/安装链显式重算。 */
+export function clearPackageContentHashCache(packageRoot?: string): void {
+  if (packageRoot === undefined) {
+    packageContentHashCache.clear();
+    return;
+  }
+  packageContentHashCache.delete(cacheKeyOf(packageRoot));
+  packageContentHashCache.delete(path.resolve(packageRoot));
+}
+
+/** 缓存诊断（测试/日志）：累计命中、未命中、真实文件读取次数与当前缓存规模。 */
+export function packageContentHashCacheStats(): { hits: number; misses: number; fileReads: number; roots: number; files: number } {
+  let files = 0;
+  for (const entries of packageContentHashCache.values()) files += entries.size;
+  return { ...cacheStats, roots: packageContentHashCache.size, files };
+}
+
+/** 缓存键：realpath 归一（/tmp→/private/tmp、Windows 盘符大小写/8.3 短名）；失败回退 resolve。 */
+function cacheKeyOf(packageRoot: string): string {
+  try {
+    return fs.realpathSync.native(packageRoot);
+  } catch {
+    return path.resolve(packageRoot);
+  }
+}
+
+/** 单文件全量字节 sha256（1MiB 分块流式；与原实现同一读取方式）。 */
+function hashFileBytes(full: string): string {
+  const fileHash = crypto.createHash('sha256');
+  const fd = fs.openSync(full, 'r');
+  try {
+    const buffer = Buffer.alloc(HASH_CHUNK_BYTES);
+    for (;;) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (read === 0) break;
+      fileHash.update(buffer.subarray(0, read));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return fileHash.digest('hex');
+}
+
 export function runtimePackagesRoot(dataRoot: string): string {
   return path.join(dataRoot, 'agent', 'runtime-packages');
 }
@@ -157,6 +243,8 @@ function locatePackageRoot(installDir: string, layout: AmagiPackageInstallRecord
  * - 包内任何 symlink（目录或文件）一律拒绝——symlink 可指向包外可变内容，
  *   不能留下未哈希的可加载入口；
  * - 超 HashBudget（文件数/总字节）明确抛 amagi_hash_budget_exceeded，绝不截断。
+ * - P0.3：逐文件 BigInt Stat 指纹命中时复用已算摘要（见 packageContentHashCache），
+ *   输出值与全量重算恒等；symlink/预算检查不经过缓存、零放宽。
  */
 export function computePackageContentHash(
   packageRoot: string,
@@ -165,49 +253,69 @@ export function computePackageContentHash(
   if (!fs.existsSync(packageRoot)) {
     throw new AmagiPackageError('amagi_package_missing', `amagi-pi 包目录不存在: ${packageRoot}`);
   }
-  const relFiles: string[] = [];
+  interface FileEntry { full: string; size: bigint; mtimeNs: bigint; ctimeNs: bigint; ino: bigint }
+  const filesByRel = new Map<string, FileEntry>();
   const walk = (dir: string): void => {
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isSymbolicLink()) {
+    for (const name of fs.readdirSync(dir)) {
+      const full = path.join(dir, name);
+      const stat = fs.lstatSync(full, { bigint: true });
+      if (stat.isSymbolicLink()) {
         throw new AmagiPackageError('amagi_symlink_in_package',
           `包内存在 symlink（未哈希的可加载入口，拒绝内容冻结）: ${path.relative(packageRoot, full) || full}`);
       }
-      if (entry.isDirectory()) { walk(full); continue; }
-      if (!entry.isFile()) continue; // fifo/socket 等跳过（不可执行入口）
-      relFiles.push(path.relative(packageRoot, full).split(path.sep).join('/'));
+      if (stat.isDirectory()) { walk(full); continue; }
+      if (!stat.isFile()) continue; // fifo/socket 等跳过（不可执行入口）
+      filesByRel.set(path.relative(packageRoot, full).split(path.sep).join('/'), {
+        full, size: stat.size, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, ino: stat.ino,
+      });
     }
   };
   walk(packageRoot);
+  const relFiles = [...filesByRel.keys()].sort();
   if (relFiles.length > budget.maxFiles) {
     throw new AmagiPackageError('amagi_hash_budget_exceeded',
       `文件数 ${relFiles.length} 超预算 ${budget.maxFiles}——内容冻结拒绝（不产出截断哈希）`);
   }
-  relFiles.sort();
+  const cacheKey = cacheKeyOf(packageRoot);
+  const cached = packageContentHashCache.get(cacheKey);
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  const next = new Map<string, CachedFileDigest>();
   let chain = crypto.createHash('sha256');
   let bytes = 0;
   for (const rel of relFiles) {
-    const full = path.join(packageRoot, rel);
-    const size = fs.statSync(full).size;
+    const entry = filesByRel.get(rel)!;
+    const size = Number(entry.size);
     if (bytes + size > budget.maxTotalBytes) {
       throw new AmagiPackageError('amagi_hash_budget_exceeded',
         `总字节数将超预算 ${budget.maxTotalBytes}（已 ${bytes} + ${rel} ${size}）——内容冻结拒绝（不产出截断哈希）`);
     }
-    const fileHash = crypto.createHash('sha256');
-    const fd = fs.openSync(full, 'r');
-    try {
-      const buffer = Buffer.alloc(HASH_CHUNK_BYTES);
-      for (;;) {
-        const read = fs.readSync(fd, buffer, 0, buffer.length, null);
-        if (read === 0) break;
-        fileHash.update(buffer.subarray(0, read));
-      }
-    } finally {
-      fs.closeSync(fd);
+    const prior = cached?.get(rel);
+    const fingerprintMatches = prior !== undefined
+      && prior.size === entry.size && prior.mtimeNs === entry.mtimeNs
+      && prior.ctimeNs === entry.ctimeNs && prior.ino === entry.ino;
+    let digest: string;
+    let trusted: boolean;
+    if (prior && fingerprintMatches && prior.trusted) {
+      digest = prior.digest;
+      trusted = true;
+      cacheStats.hits += 1;
+    } else {
+      digest = hashFileBytes(entry.full);
+      cacheStats.misses += 1;
+      cacheStats.fileReads += 1;
+      // 读取时刻 mtime 已足够旧才信任：之后任一写入的 mtime 必然落在更晚的时间戳粒度桶
+      trusted = nowNs - entry.mtimeNs >= PACKAGE_HASH_RECENT_WRITE_GUARD_NS;
     }
+    next.set(rel, { size: entry.size, mtimeNs: entry.mtimeNs, ctimeNs: entry.ctimeNs, ino: entry.ino, trusted, digest });
     bytes += size;
-    chain = chain.update(`${rel}\0${size}\0${fileHash.digest('hex')}\0`, 'utf-8');
+    chain = chain.update(`${rel}\0${size}\0${digest}\0`, 'utf-8');
+  }
+  packageContentHashCache.delete(cacheKey);
+  packageContentHashCache.set(cacheKey, next);
+  while (packageContentHashCache.size > PACKAGE_HASH_CACHE_MAX_ROOTS) {
+    const oldest = packageContentHashCache.keys().next().value;
+    if (oldest === undefined) break;
+    packageContentHashCache.delete(oldest);
   }
   return { contentHash: chain.digest('hex'), files: relFiles.length, bytes };
 }

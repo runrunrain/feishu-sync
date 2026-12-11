@@ -8,11 +8,21 @@
  *
  * server 在此处产生会话/构建 SSE 的 tool 事件摘要以外的审计记录
  * （Work 写操作审计在 AgentToolService 内落盘）。
+ *
+ * v2 子任务身份确认短等待（kb-build-optimization-v2 P0.4a）：GET /tools 带
+ * X-Amagi-Task-Id 且关联上下文是 v2 child 凭据时，若该身份刚触达仍为 pending，
+ * 先在观测窗口内短等创建事件确认（BuildActorStore.waitForConfirmation），再按
+ * 账本状态下发工具面——常态几百毫秒内确认到达即首次拿到完整写工具面；超时
+ * 未确认照旧 fail-closed 返回只读面（claude-bridge.cjs F02 list_changed 轮询兜底）。
+ * 等待只影响时机，不改变任何授权裁决。
  */
 
 import { Hono } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { AgentToolService } from '../agent/agent-tool-service.js';
+import type { AgentRunContext } from '../types/agent-knowledge.js';
+import type { BuildActorStore } from '../kb/build-actors.js';
+import { ACTOR_CONFIRMATION_WAIT_DEFAULT_MS } from '../kb/build-actors.js';
 
 const LOOPBACK_HOSTS = new Set([
   '127.0.0.1', 'localhost', '[::1]', '[0:0:0:0:0:0:0:1]', '127.0.0.1:*', 'localhost:*',
@@ -24,8 +34,41 @@ function isLoopbackHost(host: string | undefined): boolean {
   return LOOPBACK_HOSTS.has(host) || LOOPBACK_HOSTS.has(bare) || bare === '[::1]';
 }
 
-export function agentInternalRoutes(toolService: AgentToolService): Hono {
+export interface AgentInternalRouteOptions {
+  /** v2 子任务首次 tools/list 等待身份确认的上限（ms；默认 1200，观测窗口 ≤3000）。 */
+  confirmationWaitMs?: number;
+}
+
+export function agentInternalRoutes(toolService: AgentToolService, options: AgentInternalRouteOptions = {}): Hono {
   const routes = new Hono();
+  const confirmationWaitMs = Math.max(0, options.confirmationWaitMs ?? ACTOR_CONFIRMATION_WAIT_DEFAULT_MS);
+
+  /**
+   * v2 child 凭据的成果账本（只读取 actorStore）。InternalRunContext.options 不在
+   * 公开 AgentRunContext 类型上，这里按结构只读访问；工具面仍由 getToolSpecsForToken
+   * 按账本状态裁决，本函数不放宽任何权限。
+   */
+  function childActorStoreOf(context: AgentRunContext | null): BuildActorStore | null {
+    const orchestration = (context as { options?: { orchestration?: { credential?: unknown; actorStore?: unknown } } } | null)?.options?.orchestration;
+    if (!orchestration || orchestration.credential !== 'child') return null;
+    const store = orchestration.actorStore as Partial<BuildActorStore> | null | undefined;
+    if (!store || typeof store.ensurePendingIdentity !== 'function' || typeof store.waitForConfirmation !== 'function') return null;
+    return store as BuildActorStore;
+  }
+
+  /** pending 身份短等创建事件确认；任何异常都不影响后续按原语义下发。 */
+  async function waitForActorConfirmation(token: string, amagiTaskId: string, amagiAgent: string | undefined, waitMs: number): Promise<void> {
+    try {
+      const store = childActorStoreOf(toolService.getContext(token));
+      if (!store) return;
+      // 只读触达登记（与 getToolSpecsForToken 内部同一幂等入口）：首次触达起算观测窗口
+      const actor = store.ensurePendingIdentity(amagiTaskId, amagiAgent);
+      if (actor.status !== 'pending') return;
+      await store.waitForConfirmation(amagiTaskId, waitMs);
+    } catch {
+      // 身份登记异常（如非法 taskId）交由 getToolSpecsForToken 按既有语义处理
+    }
+  }
 
   // 三重校验中间件（对 /api/agent-internal/* 全部生效）
   routes.use('/api/agent-internal/*', async (c, next) => {
@@ -55,13 +98,16 @@ export function agentInternalRoutes(toolService: AgentToolService): Hono {
     await next();
   });
 
-  routes.get('/api/agent-internal/tools', (c) => {
+  routes.get('/api/agent-internal/tools', async (c) => {
     const token = c.req.header('X-Agent-Run-Token') ?? '';
     // v2（设计 v2 §4.1）：受信身份头（桥接 env 透传，不采信模型参数）。
     const identity = {
       amagiTaskId: c.req.header('X-Amagi-Task-Id') || undefined,
       amagiAgent: c.req.header('X-Amagi-Agent') || undefined,
     };
+    if (identity.amagiTaskId) {
+      await waitForActorConfirmation(token, identity.amagiTaskId, identity.amagiAgent, confirmationWaitMs);
+    }
     const specs = toolService.getToolSpecsForToken(token, identity);
     if (specs === null) {
       return c.json({ error: 'run_token_invalid', message: '运行令牌无效或已过期' }, 401);

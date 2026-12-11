@@ -14,7 +14,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createChatAttachmentFamily } from './tools/chat-attachment-family.js';
 import { isBlankWorkbookPlaceholder, reconcileBlankCsvCoverage } from '../kb/blank-csv-coverage.js';
-import { computePublishReadiness, type PublishReadinessPreview } from '../kb/publish-readiness.js';
+import {
+  collectStagingDraftFingerprints,
+  computePublishReadiness,
+  invalidateStagingDocFingerprint,
+  probeVerifiedSource,
+  type PublishReadinessPreview,
+  type SourceProbeCache,
+  type StagingDraftFingerprintCache,
+} from '../kb/publish-readiness.js';
 import { sourceChangeBaseline, summarizeSourceChanges, type SourceChangeBaseline } from '../kb/source-change-summary.js';
 import { renderCsvTableImport } from '../kb/csv-table-import.js';
 import { MAX_STANDARD_DOC_BYTES } from '../kb/standard-doc-limits.js';
@@ -103,6 +111,7 @@ import {
 } from '../kb/knowledge-schema.js';
 import {
   contentResourceHash,
+  describeRegisteredReceipts,
   csvNonEmptyColumnLabels,
   csvWindowSerializedEstimate,
   parseCsvRecords,
@@ -123,6 +132,7 @@ import {
   type ImageResourceStatus,
 } from '../kb/evidence-resources.js';
 import { computeCandidateHash, type ReviewIssue, type ReviewReport } from '../kb/orchestration-contracts.js';
+import { lineDiff } from '../kb/line-diff.js';
 import {
   REVIEW_DEP_DECLARATION,
   REVIEW_DEP_DECLARATION_SCOPE,
@@ -194,6 +204,51 @@ export class ToolError extends Error {
   }
 }
 
+/**
+ * P1.3（kb-build-optimization-v2 W3）：交接前置检查——本人有效 doc 分配的
+ * 目标文档中，最新问题清单里仍处登记时状态（正文哈希 + 声明哈希与
+ * originBinding 完全一致，即登记后未被触碰）的 blocking 问题。只读：
+ * 不改清单、不改分配、不推进任何门禁计数。
+ */
+function untouchedBlockingIssuesForActor(store: BuildActorStore, nativeTaskId: string): Array<{
+  issueKey: string; targetPath: string; draftLocation: string | null; description: string;
+}> {
+  const targets = new Set(store.listAssignments()
+    .filter((assignment) => assignment.ownerTaskId === nativeTaskId && assignment.status === 'active' && assignment.targetKind === 'doc')
+    .flatMap((assignment) => assignment.targets));
+  if (targets.size === 0) return [];
+  const latest = store.listIssueLists().at(-1);
+  if (!latest) return [];
+  const untouched: Array<{ issueKey: string; targetPath: string; draftLocation: string | null; description: string }> = [];
+  for (const issue of latest.issues) {
+    if (issue.severity !== 'blocking' || !issue.targetPath || !targets.has(issue.targetPath)) continue;
+    if (!issue.originBinding) continue;
+    const current = currentPathCandidateBinding(store.stagingRoot, issue.targetPath)
+      ?? bodyOnlyPathBinding(store.stagingRoot, issue.targetPath);
+    if (current && current.docHash === issue.originBinding.docHash
+      && current.declarationHash === issue.originBinding.declarationHash) {
+      untouched.push({ issueKey: issue.issueKey, targetPath: issue.targetPath, draftLocation: issue.draftLocation, description: issue.description });
+    }
+  }
+  return untouched;
+}
+
+/** P1.3（W3）：草稿尚无声明文件（knowledge-draft.json 不存在）时
+ * currentPathCandidateBinding 返回 null；此时以正文哈希 + 固定声明哨兵构造
+ * 候选绑定，使「登记后正文是否被触碰」仍可判定。路径逃逸或文件缺失返回 null。 */
+const NO_DECLARATIONS_SENTINEL = 'no-declarations';
+function bodyOnlyPathBinding(stagingRoot: string, docPath: string): { docHash: string; declarationHash: string } | null {
+  try {
+    const docsDir = path.resolve(stagingRoot, 'docs');
+    const file = path.resolve(docsDir, docPath);
+    if (!file.startsWith(`${docsDir}${path.sep}`)) return null;
+    if (fs.existsSync(path.join(stagingRoot, 'knowledge-draft.json'))) return null; // 有声明文件时以真实绑定为准
+    return { docHash: contentResourceHash(fs.readFileSync(file, 'utf8')), declarationHash: NO_DECLARATIONS_SENTINEL };
+  } catch {
+    return null;
+  }
+}
+
 /** P1-S4（§2.4）：raw_links 双向各方向返回上限。 */
 const RAW_LINKS_LIMIT = 200;
 
@@ -203,6 +258,10 @@ export interface BuildRunState {
   progressiveBlocked?: Map<string, { key: string; groups: Array<{ code: string; count: number; examples: string[] }>; at: string }>;
   /** 内存中仅记录本进程写时校验并落盘成功的证据；重启后回退完整校验。 */
   verifiedEvidence?: Set<string>;
+  /** P0.2b：staging 草稿指纹缓存（路径 → lstat 身份 + 清单哈希 + 标准头）；写工具落盘后失效。 */
+  draftFingerprints?: StagingDraftFingerprintCache;
+  /** P0.2b：只读元数据探测（build_manifest / 覆盖事实）的源验证短缓存；读正文与发布核验不经过。 */
+  sourceProbes?: SourceProbeCache;
   validationWarnings?: KbBuildReportIssue[];
   knowledgeBaseRoot: string;
   snapshot: RawSourceSnapshot;
@@ -1524,14 +1583,20 @@ export class AgentToolService {
       } else {
         const listing = csvResources.map((item) =>
           `${item.resourceId}（${item.label}，${parseCsvRecords(item.lines.join('\n')).records.length} 条 record）`).join('；');
+        // P1.3（W3）：可用 ID 内联列出（模型此前需再读 raw_read 资源表才能修复）。
         throw new ToolError('invalid_request',
-          `raw_csv_find 需要参数 resourceId：来源 ${objToken} 有 ${csvResources.length} 个 CSV 附件，须指明其一——${listing}`);
+          `raw_csv_find 需要参数 resourceId：来源 ${objToken} 有 ${csvResources.length} 个 CSV 附件，须指明其一。可用 resourceId: [${csvResources.map((item) => item.resourceId).join(', ')}]——${listing}`);
       }
     } else {
       resourceId = requireString(args, 'resourceId', 1, 512);
     }
     const resource = assembled.resources.find((item) => item.resourceId === resourceId && item.kind === 'csv');
-    if (!resource) throw new ToolError('not_found', `冻结源没有该 CSV 资源: ${resourceId}`, 404);
+    if (!resource) {
+      const available = csvResources.length
+        ? `。可用 resourceId: [${csvResources.map((item) => item.resourceId).join(', ')}]`
+        : `（来源 ${objToken} 没有 CSV 附件资源）`;
+      throw new ToolError('not_found', `冻结源没有该 CSV 资源: ${resourceId}${available}`, 404);
+    }
     const parsed = parseCsvRecords(resource.lines.join('\n'));
     const columnName = (index: number): string => {
       let n = index + 1;
@@ -1730,7 +1795,7 @@ export class AgentToolService {
    * 附件 x -->\n'）追加。返回值描述每段输出来自哪份资源哪段行列，或属于
    * 应用派生内容。源变更毒化语义与 readRawContent 一致。
    */
-  private assembleBuildRead(state: BuildRunState, entry: RawSourceSnapshotEntry): {
+  private assembleBuildRead(state: BuildRunState, entry: RawSourceSnapshotEntry, options: { probe?: boolean } = {}): {
     lines: string[];
     segments: Array<{ resourceId?: string; derived?: string; outStart: number; outEnd: number; resStart?: number; resEnd?: number }>;
     resources: Array<{
@@ -1747,7 +1812,9 @@ export class AgentToolService {
   } {
     let verified;
     try {
-      verified = state.snapshot.readVerified(state.knowledgeBaseRoot, entry.objToken);
+      verified = options.probe
+        ? probeVerifiedSource(state, entry.objToken)
+        : state.snapshot.readVerified(state.knowledgeBaseRoot, entry.objToken);
     } catch (error) {
       // F3-R08：与 readRawContent 同语义——构建期间源变更毒化整个构建
       if (error instanceof PathGuardError && error.code === 'source_changed_during_build') {
@@ -2000,6 +2067,17 @@ export class AgentToolService {
     };
     for (const [key, group] of groups) {
       const [sourceId, resourceId] = key.split('\u0000');
+      // P1.3（W3）：列出本构建已对该资源登记的回执与行区间（≤8 张，覆盖组内
+      // 首个 selector 者排前），作者可直接改填 readReceiptId 而不必重读。
+      const registered = this.loadReadReceipts(state);
+      const firstSelector = group.find((scope) => scope.selector.kind === 'text_span')?.selector;
+      lines.push(`资源 ${resourceId}${describeRegisteredReceipts({
+        receipts: registered.map((receipt) => ({
+          readReceiptId: receipt.readReceiptId, resourceId: receipt.resourceId,
+          lineStart: receipt.selector.lineStart, lineEnd: receipt.selector.lineEnd,
+        })),
+        sourceId, resourceId, ...(firstSelector ? { selector: firstSelector } : {}),
+      })}`);
       const textJudged = group.flatMap((scope): Array<{ start: number; end: number; ids: string[]; reason: string | null }> =>
         scope.selector.kind === 'text_span'
           ? [{ start: scope.selector.lineStart, end: scope.selector.lineEnd, ids: [scope.evidenceId], reason: null }] : []);
@@ -2404,6 +2482,20 @@ export class AgentToolService {
   private toolDraftRead(context: InternalRunContext, args: Record<string, unknown>): ToolResult {
     const docPath = requireString(args, 'path', 1, 600);
     const metadataOnly = args.metadataOnly === true;
+    // P2.2（W3）：lineStart/lineEnd 绝对行窗口（1 起始，首行 # 标题为第 1 行，
+    // 与默认返回行号口径一致）。与 offset/limit 分页、metadataOnly 互斥：
+    // 同时出现属于坐标歧义，报精确错误而不是静默取其一。
+    const hasWindow = args.lineStart !== undefined || args.lineEnd !== undefined;
+    if (hasWindow && (args.offset !== undefined || args.limit !== undefined)) {
+      throw new ToolError('invalid_request', 'lineStart/lineEnd 与 offset/limit 不能同时使用：绝对行窗口只传 lineStart/lineEnd（1 起始，含 # 标题行）');
+    }
+    if (hasWindow && metadataOnly) {
+      throw new ToolError('invalid_request', 'lineStart/lineEnd 与 metadataOnly 不能同时使用：metadataOnly 不返回正文行');
+    }
+    const lineStart = args.lineStart === undefined ? null : optionalInt(args, 'lineStart', 1, 1, 10_000_000);
+    const lineEnd = args.lineEnd === undefined ? null : optionalInt(args, 'lineEnd', 1, 1, 10_000_000);
+    // P2.3（W3）：相对已发布正式版的紧凑 diff 摘要（diffAgainstBaseline 为别名）。
+    const includeBaselineDiff = args.includeBaselineDiff === true || args.diffAgainstBaseline === true;
     const offset = optionalInt(args, 'offset', 0, 0, 10_000_000);
     // WP-E（E3）：minimum 放宽到 0——limit:0 语义无歧义：只返回声明/元数据
     // 不返回正文行；无声明请求时下方报精确错误（实测 11 次 limit expected
@@ -2435,7 +2527,20 @@ export class AgentToolService {
     const fileText = target === null ? '' : fs.readFileSync(target, 'utf-8');
     const body = stripStdHeader(fileText);
     const lines = missing ? [] : body.split('\n');
-    const slice = metadataOnly ? [] : lines.slice(offset, offset + limit);
+    let window: { start: number; end: number } | null = null;
+    if (hasWindow) {
+      if (missing) throw new ToolError('not_found', `草稿不存在: ${docPath}`, 404);
+      const start = lineStart ?? 1;
+      const end = lineEnd ?? lines.length;
+      if (start > lines.length) {
+        throw new ToolError('invalid_request', `lineStart=${start} 超出草稿总行数 ${lines.length}（行号 1 起始，含 # 标题行）`);
+      }
+      if (end < start) {
+        throw new ToolError('invalid_request', `lineEnd=${end} 不能小于 lineStart=${start}`);
+      }
+      window = { start, end: Math.min(end, lines.length) };
+    }
+    const slice = metadataOnly ? [] : window ? lines.slice(window.start - 1, window.end) : lines.slice(offset, offset + limit);
     let declarationText = '';
     if (includeDeclarations) {
       const state = requireBuildState(context);
@@ -2472,16 +2577,65 @@ export class AgentToolService {
       };
       metadataText = `<draft_metadata>${JSON.stringify(metadata)}</draft_metadata>`;
     }
+    let baselineDiffSummary: Record<string, unknown> | null = null;
+    if (includeBaselineDiff) {
+      baselineDiffSummary = this.draftBaselineDiffSummary(context, docPath, missing ? null : body);
+    }
+    const baselineDiffText = baselineDiffSummary ? `\n\n<baseline_diff>${JSON.stringify(baselineDiffSummary)}</baseline_diff>` : '';
+    const windowHeader = window ? `lines ${window.start}-${window.end} of ${lines.length}\n` : '';
     return {
-      content: [{ type: 'text', text: metadataOnly ? metadataText : (missing ? `<missing_draft path="${docPath}">正文缺失；请根据原始来源重建并重申下方对象声明。</missing_draft>` : slice.join('\n')) + declarationText }],
+      content: [{ type: 'text', text: (metadataOnly ? metadataText : (missing ? `<missing_draft path="${docPath}">正文缺失；请根据原始来源重建并重申下方对象声明。</missing_draft>` : windowHeader + slice.join('\n')) + declarationText) + baselineDiffText }],
       details: {
         path: docPath,
         offset,
         returnedLines: slice.length,
         totalLines: lines.length,
         missing,
+        ...(window ? { lineStart: window.start, lineEnd: window.end } : {}),
+        ...(baselineDiffSummary ? { baselineDiff: baselineDiffSummary } : {}),
         ...(editCoordinates ? { editContentHash: editCoordinates.contentHash, editParamTotalLines: editCoordinates.paramTotalLines } : {}),
       },
+    };
+  }
+
+  /**
+   * P2.3（W3）：草稿相对已发布正式版（CURRENT 同路径文档）的紧凑变更摘要。
+   * 基准取当前指针指向的 release（增量构建期间指针不会移动，即本构建基线）；
+   * 复用 kb/line-diff 的有界逐行 diff。无发布/无同路径文档/不可读分别注明，
+   * 不抛错——diff 只是附加信息，不改变读取结果。
+   */
+  private draftBaselineDiffSummary(context: InternalRunContext, docPath: string, draftBody: string | null): Record<string, unknown> {
+    const store = this.storeFor(context.options.outputRoot);
+    const manifest = store.readManifest();
+    if (!manifest) return { baseline: null, status: 'no_published_release', note: '标准知识库尚未发布，无基准可比较' };
+    const baseline = { releaseId: manifest.releaseId, path: docPath };
+    const doc = store.findDoc(manifest, { path: docPath });
+    if (!doc) return { baseline, status: 'new_in_draft', note: '正式版无同路径文档（本篇为新增）' };
+    if (draftBody === null) return { baseline: { ...baseline, contentHash: doc.contentHash }, status: 'removed_in_draft', note: '正式版存在该文档而本构建 staging 无此草稿' };
+    let published: string;
+    try {
+      published = store.readReleaseDoc(manifest.releaseId, doc).markdown;
+    } catch {
+      return { baseline: { ...baseline, contentHash: doc.contentHash }, status: 'baseline_unreadable' };
+    }
+    if (published === draftBody) {
+      return { baseline: { ...baseline, contentHash: doc.contentHash }, status: 'unchanged', additions: 0, deletions: 0 };
+    }
+    const diff = lineDiff(published, draftBody, 12_000);
+    const headingOf = (text: string): string[] => text.split('\n')
+      .filter((line) => /^#{1,6}\s/.test(line)).map((line) => line.replace(/^#{1,6}\s+/, '').trim());
+    const publishedHeadings = new Set(headingOf(published));
+    const draftHeadings = new Set(headingOf(draftBody));
+    return {
+      baseline: { ...baseline, contentHash: doc.contentHash },
+      status: 'changed',
+      additions: diff.additions,
+      deletions: diff.deletions,
+      truncated: diff.truncated,
+      ...(diff.wholeBlock ? { wholeBlock: true } : {}),
+      addedHeadings: headingOf(draftBody).filter((heading) => !publishedHeadings.has(heading)).slice(0, 20),
+      removedHeadings: headingOf(published).filter((heading) => !draftHeadings.has(heading)).slice(0, 20),
+      patch: diff.patch,
     };
   }
 
@@ -2908,6 +3062,8 @@ export class AgentToolService {
       // 时整体失败（毒化构建，不部分写入），先留旧字节快照供回滚。
       const previousBytes = fs.existsSync(target) ? fs.readFileSync(target) : null;
       atomicWriteFile(target, full);
+      // P0.2b：落盘后指纹缓存失效（同 tick 同长度覆写 stat 不可区分，必须显式失效）。
+      invalidateStagingDocFingerprint(state, docPath);
       if (declaration) {
         declaration.draft.docs[docPath] = { docId, revision: declaration.draftRevision, bodyLineOffset, basis: 'draft' };
         const bytes = Buffer.byteLength(full, 'utf-8');
@@ -2937,6 +3093,7 @@ export class AgentToolService {
           try {
             if (previousBytes === null) removeFileInside(path.join(state.stagingRoot, 'docs'), docPath);
             else atomicWriteFile(target, previousBytes);
+            invalidateStagingDocFingerprint(state, docPath);
           } catch { /* 已尽力回滚 */ }
           const message = `知识声明持久化失败（构建已毒化）: ${error instanceof Error ? error.message : String(error)}`;
           state.poisoned = { code: 'kb_declaration_write_failed', message };
@@ -3053,6 +3210,7 @@ export class AgentToolService {
     // S4（§4.3）：删除同样受路径认领约束；收尾轮不受限
     this.assertPathClaim(context, state, docPath);
     removeFileInside(path.join(state.stagingRoot, 'docs'), docPath);
+    invalidateStagingDocFingerprint(state, docPath);
     if (v2 && v2Info?.actor) {
       this.v2RecordReceipt({ v2, nativeTaskId: v2Info.actor!.nativeTaskId, kind: 'delete_doc', operationId: v2Info.operationId, payloadHash: v2Info.payloadHash, paths: [docPath], result: { content: [{ type: 'text', text: `已删除草稿 ${docPath}` }] }, invalidateReviews: true });
     }
@@ -3813,7 +3971,12 @@ export class AgentToolService {
         if (item && typeof item.itemId === 'string' && item.itemId) restatedItemIds.add(item.itemId);
       }
     }
-    const carriedCoverage = draft.coverage.filter((item) => !restatedItemIds.has(item.itemId));
+    // P1.1a（W3）：来源已不在构建快照内的旧覆盖项随来源失效一并丢弃（无法再
+    // 裁定也无法通过发布门禁）；仍在快照内的来源保持既有携带行为。
+    const effectiveSources: readonly string[] = Array.isArray(args.sources)
+      ? args.sources.filter((source): source is string => typeof source === 'string') : [];
+    const carriedCoverage = draft.coverage.filter((item) => !restatedItemIds.has(item.itemId)
+      && (effectiveSources.includes(item.sourceRef.sourceId) || state.snapshot.has(item.sourceRef.sourceId)));
     const referencedRemovedIds = [...removedIds].filter((id) =>
       carriedCoverage.some((item) => item.disposition === 'mapped' && item.targetObjectIds?.includes(id)));
     if (referencedRemovedIds.length > 0) {
@@ -4399,7 +4562,9 @@ export class AgentToolService {
       });
     }
     const newItemIds = new Set(newCoverage.map((item) => item.itemId));
-    draft.coverage = draft.coverage.filter((item) => !newItemIds.has(item.itemId));
+    // P1.1a（W3）：来源已不在构建快照内、且不在本篇有效来源中的旧覆盖项随来源失效丢弃
+    draft.coverage = draft.coverage.filter((item) => !newItemIds.has(item.itemId)
+      && (effectiveSources.includes(item.sourceRef.sourceId) || state.snapshot.has(item.sourceRef.sourceId)));
     draft.coverage.push(...newCoverage);
     // Source reconstruction appends CSV attachments after the Markdown body.
     // The model must not guess whether a blank tab is an unread design gap.
@@ -4491,7 +4656,7 @@ export class AgentToolService {
       // 审查凭据也是受控知识写入：重检ctx、actor、代次及发布窗口。
       this.assertRunLeaseActive(context);
       this.assertV2Access(context, 'kb_submit_review', meta);
-      const entriesNow = this.stagingDraftEntries(state).filter((entry) => expected.scopePaths.includes(entry.path));
+      const entriesNow = this.stagingDraftEntries(state, { fresh: true }).filter((entry) => expected.scopePaths.includes(entry.path));
       if (computeCandidateHash({ documents: entriesNow }) !== expected.draftHash) {
         return { marked: 0, deferredReason: 'draft_changed_since_review' };
       }
@@ -4832,7 +4997,7 @@ export class AgentToolService {
     const coverageInput = asRecord(args.coverage);
     if (!coverageInput) throw new ToolError('invalid_request', 'coverage 必须是对象');
     const sourceRefs = optStrArray(coverageInput, 'sourceRefs') ?? [];
-    const allEntries = this.stagingDraftEntries(state);
+    const allEntries = this.stagingDraftEntries(state, { fresh: true });
     // A source may produce many independently publishable documents. Bind a
     // review to the exact document paths when supplied; derive all documents
     // from sourceRefs only for older callers. The server still computes every
@@ -5043,23 +5208,12 @@ export class AgentToolService {
     }
   }
 
-  /** staging 草稿清单哈希输入（path + 内容 sha256，按 path 排序；空库哈希稳定）。 */
-  private stagingDraftEntries(state: BuildRunState): Array<{ path: string; contentHash: string }> {
-    const docsDir = path.join(state.stagingRoot, 'docs');
-    const entries: Array<{ path: string; contentHash: string }> = [];
-    const walk = (dir: string, prefix: string): void => {
-      if (!fs.existsSync(dir)) return;
-      for (const name of fs.readdirSync(dir).sort()) {
-        const child = path.join(dir, name);
-        const lstat = fs.lstatSync(child);
-        if (lstat.isDirectory()) walk(child, `${prefix}${name}/`);
-        else if (name.endsWith('.md')) {
-          entries.push({ path: `${prefix}${name}`, contentHash: contentResourceHash(fs.readFileSync(child, 'utf-8')) });
-        }
-      }
-    };
-    walk(docsDir, '');
-    return entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  /** staging 草稿清单哈希输入（path + 内容 sha256，按 path 排序；空库哈希稳定）。
+   * P0.2b：经指纹缓存读取（lstat 身份命中且已过稳定期不重读）；fresh 用于
+   * 权威路径（审查回执绑定 / 发布候选哈希）强制重读并刷新缓存。 */
+  private stagingDraftEntries(state: BuildRunState, options: { fresh?: boolean } = {}): Array<{ path: string; contentHash: string }> {
+    return collectStagingDraftFingerprints(state, { fresh: options.fresh })
+      .map(({ path, contentHash }) => ({ path, contentHash }));
   }
 
   /** Show the Leader which documents are already formal in the current release.
@@ -5176,9 +5330,8 @@ export class AgentToolService {
     // 增量重建时把已发布主题的路径交给 Leader，避免仅凭源标题猜新路径，
     // 把同一主题写成第二篇。这里只读取本构建 staging 中的受控文档头。
     const existingDocPathsBySource = new Map<string, string[]>();
-    for (const doc of this.stagingDraftEntries(state)) {
-      const file = resolveInside(path.join(state.stagingRoot, 'docs'), doc.path, 'read');
-      const header = parseStdHeader(fs.readFileSync(file, 'utf-8'));
+    for (const doc of collectStagingDraftFingerprints(state)) {
+      const header = doc.stdHeader;
       if (!header) continue;
       for (const token of header.sources) {
         const paths = existingDocPathsBySource.get(token) ?? [];
@@ -5205,7 +5358,7 @@ export class AgentToolService {
       const visionImproved = visionDescriptionImproved(previous,
         visionDescriptionVersion(state.imageDescriptions?.get(entry.objToken)));
       const changeType = state.workset.get(entry.objToken) ?? (state.mode === 'full' ? 'rebuild' : null);
-      const assembled = this.assembleBuildRead(state, entry);
+      const assembled = this.assembleBuildRead(state, entry, { probe: true });
       const unresolved = unresolvedBySource.get(entry.objToken);
       const sourceAvailability = isPermissionDeniedSourcePlaceholder(assembled.resources[0]?.lines.join('\n') ?? '')
         ? 'permission_denied_placeholder'
@@ -5442,13 +5595,27 @@ export class AgentToolService {
       }
       return values;
     };
+    const openIssues = strList('openIssues');
+    // P1.3（W3）：写作方自报「无未解决问题」但本人分配的目标文档仍有登记
+    // 以来未触碰（正文哈希 + 声明哈希与 originBinding 完全一致）的阻断问题
+    // 时，缺省拒绝；确认知悉（acknowledgeUnchangedIssues:true）才放行。
+    const acknowledgeUnchangedIssues = args.acknowledgeUnchangedIssues === true;
+    if (openIssues.length === 0 && !acknowledgeUnchangedIssues) {
+      const untouched = untouchedBlockingIssuesForActor(v2.actorStore, actor.nativeTaskId);
+      if (untouched.length > 0) {
+        const listing = untouched.map((item) => `${item.issueKey}（${item.targetPath}${item.draftLocation ? `，${item.draftLocation}` : ''}）：${item.description.slice(0, 160)}`);
+        throw new ToolError('kb_blocking_issue_untouched',
+          `交接被拒：openIssues 为空，但本人分配的目标文档仍有 ${untouched.length} 条登记以来未触碰的阻断问题（正文与声明哈希均与登记时一致）——请先修订并复审，或把未解决项写进 openIssues；确认这些问题可遗留时传 acknowledgeUnchangedIssues:true 放行：\n${listing.map((line, index) => `${index + 1}. ${line}`).join('\n')}`,
+          409);
+      }
+    }
     const record = v2.actorStore.recordHandoff({
       taskId: actor.nativeTaskId,
       role: actor.role,
       summary,
       artifactRefs: strList('artifactRefs'),
       sourceScope: strList('sourceScope'),
-      openIssues: strList('openIssues'),
+      openIssues,
       nextInfo: strList('nextInfo'),
     });
     const result: ToolResult = {
@@ -5515,7 +5682,8 @@ export class AgentToolService {
     const originBindingOf = (targetPath: string | null | undefined): { docHash: string; declarationHash: string } | null | undefined => {
       if (!standard || !targetPath) return undefined;
       if (!originCache.has(targetPath)) {
-        originCache.set(targetPath, currentPathCandidateBinding(state.stagingRoot, targetPath));
+        originCache.set(targetPath, currentPathCandidateBinding(state.stagingRoot, targetPath)
+          ?? bodyOnlyPathBinding(state.stagingRoot, targetPath));
       }
       return originCache.get(targetPath) ?? null;
     };
@@ -5632,7 +5800,7 @@ export class AgentToolService {
       return { objToken, reason };
     });
     if (new Set(skipped.map(item => item.objToken)).size !== skipped.length) throw new ToolError('invalid_request', 'skipped 来源重复');
-    const entries = this.stagingDraftEntries(state);
+    const entries = this.stagingDraftEntries(state, { fresh: true });
     const candidateHash = computeCandidateHash({ documents: entries });
     // 申请的具体候选标识与当前候选不一致 → 版本冲突（仅同形 64 位哈希
     // 比对；非哈希标识交给发布管线解释，§5.4 锁定当前候选）。
@@ -6098,12 +6266,20 @@ export class AgentToolService {
     const evidenceSelectorUpdates = args.evidenceSelectorUpdates === undefined ? [] : requireArray(args, 'evidenceSelectorUpdates');
     const coverageUpdates = args.coverageUpdates === undefined ? [] : requireArray(args, 'coverageUpdates');
     const mergeInputs = args.objectMerges === undefined ? [] : requireArray(args, 'objectMerges');
-    if (patchInputs.length > 50 || evidenceClaimsAdd.length > 50 || evidenceSelectorUpdates.length > 80 || coverageUpdates.length > 20 || mergeInputs.length > 20
-      || (patchInputs.length === 0 && evidenceClaimsAdd.length === 0 && evidenceSelectorUpdates.length === 0 && coverageUpdates.length === 0 && mergeInputs.length === 0)) {
+    // P1.1a（W3）：retireObjects 清退失效来源遗留对象；pruneMissingSources 剔除
+    // 标准头中已不在快照的来源。两者都是「声明增量」，与 patches 省略/空数组
+    // 组合成纯声明模式（P1.2：不替换正文，只改声明）。
+    const retireInputs = args.retireObjects === undefined ? [] : requireArray(args, 'retireObjects');
+    const pruneMissingSources = args.pruneMissingSources === true;
+    if (patchInputs.length > 50 || evidenceClaimsAdd.length > 50 || evidenceSelectorUpdates.length > 80 || coverageUpdates.length > 20 || mergeInputs.length > 20 || retireInputs.length > 50
+      || (patchInputs.length === 0 && evidenceClaimsAdd.length === 0 && evidenceSelectorUpdates.length === 0 && coverageUpdates.length === 0 && mergeInputs.length === 0
+        && retireInputs.length === 0 && !pruneMissingSources)) {
       // WP-E（E2）：evidenceSelectorUpdates 上限 20→80（与 spec 同步）——增量
       // 文档可携带 40+ 条继承证据需批量重定位；原子语义不变。
-      throw new ToolError('invalid_request', 'patches、evidenceClaimsAdd、evidenceSelectorUpdates、coverageUpdates 与 objectMerges 至少一项非空，且分别不超过 50/50/80/20/20 项');
+      throw new ToolError('invalid_request', 'patches、evidenceClaimsAdd、evidenceSelectorUpdates、coverageUpdates 与 objectMerges 至少一项非空，且分别不超过 50/50/80/20/20 项（retireObjects ≤50；只改声明不改正文时 patches 可省略或为空数组）');
     }
+    // P1.2（W3）：coverageUpdates.itemIds 批量同去向展开（itemId XOR itemIds，服务端校验）。
+    const expandedCoverageUpdates = expandCoverageItemIdsAll(coverageUpdates);
     const objectMerges: Array<{ fromObjectId: string; toObjectId: string; reason: string }> = [];
     if (mergeInputs.length > 0) {
       const draft = this.loadKnowledgeDraft(state);
@@ -6135,6 +6311,42 @@ export class AgentToolService {
           throw new ToolError('kb_object_merge_invalid', `对象 ${fromObjectId} 与后继 ${toObjectId} 缺少共同来源证据，不能自动转移覆盖项`, 409);
         }
         objectMerges.push({ fromObjectId, toObjectId, reason });
+      }
+    }
+    // P1.1a（W3）：retireObjects 校验——对象须属本篇；其证据来源必须全部不在
+    // 当前构建快照内（或已无任何证据 = 支撑已移除，reason 说明依据）；其他
+    // 文档对象的关系/呈现入边不能由本篇写入移除 → 拒绝并提示先处理引用。
+    const retiredObjects: Array<{ objectId: string; objectKey: string; reason: string; evidenceCount: number }> = [];
+    const retiredIds = new Set<string>();
+    if (retireInputs.length > 0) {
+      const draft = this.loadKnowledgeDraft(state);
+      const docObjectIds = new Set(draft.objects.filter((object) => !object.tombstone && object.canonical?.path === docPath).map((object) => object.objectId));
+      const seen = new Set<string>();
+      for (const [index, raw] of retireInputs.entries()) {
+        const input = asRecord(raw);
+        if (!input) throw new ToolError('invalid_request', `retireObjects[${index}] 必须是对象`);
+        const objectKey = requireString(input, 'objectKey', 1, 200);
+        const reason = requireString(input, 'reason', 1, 500).trim();
+        if (!reason) throw new ToolError('invalid_request', `retireObjects[${index}].reason 不能为空白`);
+        const objectId = draft.clientKeys[objectKey] ?? objectKey;
+        if (seen.has(objectId)) throw new ToolError('invalid_request', `retireObjects 对象重复: ${objectKey}`);
+        seen.add(objectId);
+        const object = draft.objects.find((candidate) => !candidate.tombstone && candidate.objectId === objectId && candidate.canonical?.path === docPath);
+        if (!object) throw new ToolError('kb_object_retire_invalid', `retireObjects[${index}] 对象不属于草稿 ${docPath}: ${objectKey}`, 409);
+        const evidences = draft.evidence.filter((evidence) => evidence.objectId === objectId);
+        const liveSources = [...new Set(evidences.map((evidence) => evidence.sourceRef.sourceId).filter((sourceId) => state.snapshot.has(sourceId)))];
+        if (liveSources.length > 0) {
+          throw new ToolError('kb_object_retire_invalid',
+            `对象 ${objectKey} 仍有来源在当前构建快照内（${liveSources.join('、')}）的证据支撑，不能清退；内容过时请改正文，或用 objectMerges 并入后继对象`, 409);
+        }
+        const externalRelation = draft.relations.find((relation) => relation.toObjectId === objectId && !docObjectIds.has(relation.fromObjectId));
+        const externalPresentation = draft.presentations.find((presentation) => presentation.targetObjectId === objectId && !docObjectIds.has(presentation.ownerObjectId));
+        if (externalRelation || externalPresentation) {
+          throw new ToolError('kb_object_retire_invalid',
+            `对象 ${objectKey} 被其他文档的对象关系或呈现引用（${externalRelation ? `关系 ${externalRelation.fromObjectId}→${objectId}` : `呈现 ${externalPresentation!.ownerObjectId}→${objectId}`}）；请先在所属文档处理引用，不能在本篇清退`, 409);
+        }
+        retiredIds.add(objectId);
+        retiredObjects.push({ objectId, objectKey, reason, evidenceCount: evidences.length });
       }
     }
     let current = [...coordinates.paramLines];
@@ -6227,17 +6439,25 @@ export class AgentToolService {
     if (sourcesAppend.length && !sourcesAppend.every((source): source is string => typeof source === 'string')) {
       throw new ToolError('invalid_request', 'sourcesAppend 必须是字符串数组');
     }
-    const sources = [...new Set([...coordinates.sources, ...(sourcesAppend as string[])])];
+    // P1.1a（W3）：pruneMissingSources（或本次有 retireObjects 时自动）剔除已不在
+    // 快照内的头部来源；至少保留一个有效来源（writeDocCore 要求 sources 非空且全在快照）。
+    const allSources = [...new Set([...coordinates.sources, ...(sourcesAppend as string[])])];
+    const missingSources = allSources.filter((source) => !state.snapshot.has(source));
+    const pruneSources = (pruneMissingSources || retiredObjects.length > 0) && missingSources.length > 0;
+    const sources = pruneSources ? allSources.filter((source) => state.snapshot.has(source)) : allSources;
+    if (pruneSources && sources.length === 0) {
+      throw new ToolError('invalid_request', `pruneMissingSources 后 ${docPath} 没有任何仍在快照内的来源（已失效：${missingSources.join('、')}）；请用 sourcesAppend 追加有效来源或改写整篇`);
+    }
+    const prunedSources = pruneSources ? missingSources : [];
     const inheritedDeclarations = this.inheritDeclarationsForEdit(state, docPath,
       applied.map(({ startLine, endLine, newLineCount }) => ({ startLine, endLine, newLineCount })),
-      new Set(objectMerges.map((merge) => merge.fromObjectId)));
+      new Set([...objectMerges.map((merge) => merge.fromObjectId), ...retiredIds]), retiredIds);
     const inheritedCoverage: Array<Record<string, unknown>> = [];
-    if (coverageUpdates.length > 0) {
+    const restatedCoverageIds = new Set<string>();
+    if (expandedCoverageUpdates.length > 0) {
       const draft = this.loadKnowledgeDraft(state);
       const seen = new Set<string>();
-      for (const [index, raw] of coverageUpdates.entries()) {
-        const update = asRecord(raw);
-        if (!update) throw new ToolError('invalid_request', `coverageUpdates[${index}] 必须是对象`);
+      for (const update of expandedCoverageUpdates) {
         const itemId = requireString(update, 'itemId', 1, 200);
         if (seen.has(itemId)) throw new ToolError('invalid_request', `coverageUpdates.itemId 重复: ${itemId}`);
         seen.add(itemId);
@@ -6245,6 +6465,8 @@ export class AgentToolService {
         if (!old) throw new ToolError('kb_coverage_invalid', `覆盖项不存在: ${itemId}`);
         if (!coordinates.sources.includes(old.sourceRef.sourceId))
           throw new ToolError('kb_coverage_invalid', `覆盖项 ${itemId} 不属于草稿 ${docPath} 的来源`);
+        if (!state.snapshot.has(old.sourceRef.sourceId))
+          throw new ToolError('invalid_request', `覆盖项 ${itemId} 的来源 ${old.sourceRef.sourceId} 已不在构建快照内，不能重述；该覆盖项将随来源剔除（pruneMissingSources）一并移除`);
         if (update.sourceId !== undefined && update.sourceId !== old.sourceRef.sourceId)
           throw new ToolError('kb_coverage_invalid', `覆盖项 ${itemId} 的来源不可变`);
         if (update.category !== undefined && update.category !== old.category)
@@ -6268,6 +6490,36 @@ export class AgentToolService {
             ? { targetKeys } : {}),
           ...((update.reason !== undefined || disposition === 'excluded_template' || disposition === 'excluded_nonknowledge' || disposition === 'unresolved')
             ? { reason: update.reason ?? old.reason } : {}),
+        });
+      }
+      for (const itemId of seen) restatedCoverageIds.add(itemId);
+    }
+    // P1.1a（W3）：清退对象的覆盖映射清理——引用被清退对象的覆盖项按原 itemId
+    // 重述：targetObjectIds 去掉已清退 ID；mapped 项去掉后无目标 → 转
+    // unresolved（去向待重新裁定，reason 记录清退依据），避免门禁悬空拒绝。
+    let cleanedCoverageTargets = 0;
+    if (retiredIds.size > 0) {
+      const draft = this.loadKnowledgeDraft(state);
+      for (const item of draft.coverage) {
+        if (restatedCoverageIds.has(item.itemId)) continue;
+        const dangling = item.targetObjectIds.filter((id) => retiredIds.has(id));
+        if (dangling.length === 0) continue;
+        if (!state.snapshot.has(item.sourceRef.sourceId)) continue; // 来源已失效：由 writeDocCore 随来源丢弃
+        const remaining = item.targetObjectIds.filter((id) => !retiredIds.has(id));
+        cleanedCoverageTargets += dangling.length;
+        if (item.disposition === 'mapped' && remaining.length === 0) {
+          inheritedCoverage.push({
+            itemId: item.itemId, sourceId: item.sourceRef.sourceId, category: item.category,
+            importance: item.importance, disposition: 'unresolved',
+            reason: `支撑对象已清退（${dangling.map((id) => retiredObjects.find((entry) => entry.objectId === id)?.reason ?? '').join('；')}）；去向待重新裁定`,
+          });
+          continue;
+        }
+        inheritedCoverage.push({
+          itemId: item.itemId, sourceId: item.sourceRef.sourceId, category: item.category,
+          importance: item.importance, disposition: item.disposition,
+          ...(item.disposition === 'mapped' ? { targetKeys: remaining } : {}),
+          ...(item.reason !== undefined ? { reason: item.reason } : {}),
         });
       }
     }
@@ -6367,7 +6619,11 @@ export class AgentToolService {
         ...(result.details ?? {}),
         edit: { operationId, patches: applied, affectedObjects, inheritedDeclarations: affectedObjects > 0,
           evidenceAdded: evidenceClaimsAdd.length,
-          objectMerges: objectMerges.map(({ fromObjectId, toObjectId, reason }) => ({ fromObjectId, toObjectId, reason })) },
+          objectMerges: objectMerges.map(({ fromObjectId, toObjectId, reason }) => ({ fromObjectId, toObjectId, reason })),
+          ...(retiredObjects.length
+            ? { retiredObjects: retiredObjects.map(({ objectKey, reason, evidenceCount }) => ({ objectKey, reason, evidenceCount })), cleanedCoverageTargets } : {}),
+          ...(prunedSources.length ? { prunedSources } : {}),
+          ...(patchInputs.length === 0 ? { declarationOnly: true } : {}) },
       },
     };
     if (v2Info?.actor) {
@@ -6439,6 +6695,8 @@ export class AgentToolService {
     docPath: string,
     patches: Array<{ startLine: number; endLine: number; newLineCount: number }>,
     excludedObjectIds: ReadonlySet<string> = new Set(),
+    /** P1.1a（W3）：被清退对象——本篇其余对象指向它们的关系/呈现入边一并移除 */
+    dropReferencesTo: ReadonlySet<string> = new Set(),
   ): Record<string, unknown> {
     const draftFile = path.join(state.stagingRoot, 'knowledge-draft.json');
     if (!state.knowledgeDraft && !fs.existsSync(draftFile)) return {};
@@ -6472,7 +6730,15 @@ export class AgentToolService {
         bodyRange: shift(claim.bodyRange),
       })),
     }));
-    const evidence = draft.evidence.filter((item) => ids.has(item.objectId));
+    // P1.1a（W3）：来源已不在构建快照内的继承证据无法再验证（resourcesFor 会拒绝），
+    // 随 pruneMissingSources / retireObjects 一并丢弃；对象保留为零证据，可凭理由清退或补证。
+    const evidence = draft.evidence.filter((item) => ids.has(item.objectId) && state.snapshot.has(item.sourceRef.sourceId));
+    // F01（W5）：存活关系的依据证据同步剔除因来源失效而被清理的悬空证据 ID。
+    // 本篇对象在 kb_edit_doc 中全部重申，其证据以上方继承的 evidenceClaims 为准
+    // （失效源证据已丢弃，writeDocCore 同步删除其 evidenceKeys 登记）；他篇对象的
+    // 证据虽仍留在草稿，但来源已失效者同样不可验证，不计入有效集合。剔除后无证据
+    // 的关系保留（schema 不要求关系至少 1 条证据）；模型显式传入的无效 evidenceKeys
+    // 仍由 writeDocCore 严格拒绝。
     const evidenceInputs = evidence.map((item) => ({
       clientKey: evidenceKeyById.get(item.evidenceId) ?? item.evidenceId,
       objectKey: refOf(item.objectId),
@@ -6484,7 +6750,8 @@ export class AgentToolService {
       ...(item.readReceiptId ? { readReceiptId: item.readReceiptId } : {}),
     }));
     const presentationInputs = draft.presentations
-      .filter((item) => ids.has(item.ownerObjectId) && item.kind !== 'canonical')
+      .filter((item) => ids.has(item.ownerObjectId) && item.kind !== 'canonical'
+        && !(item.targetObjectId && dropReferencesTo.has(item.targetObjectId)))
       .map((item) => ({
         ownerKey: refOf(item.ownerObjectId),
         kind: item.kind,
@@ -6494,18 +6761,25 @@ export class AgentToolService {
         ...(item.summaryBasis ? { summaryBasis: item.summaryBasis } : {}),
         ...(item.fragmentKey ? { fragmentKey: item.fragmentKey } : {}),
       }));
+    const validEvidenceIds = new Set(evidence.map((item) => item.evidenceId));
+    for (const item of draft.evidence) {
+      if (!ids.has(item.objectId) && state.snapshot.has(item.sourceRef.sourceId)) validEvidenceIds.add(item.evidenceId);
+    }
     const relationInputs = draft.relations
-      .filter((item) => ids.has(item.fromObjectId))
-      .map((item) => ({
-        fromKey: refOf(item.fromObjectId),
-        toKey: refOf(item.toObjectId),
-        type: item.type,
-        scopeKey: item.scopeKey,
-        ...(item.evidenceIds.length ? { evidenceKeys: item.evidenceIds.map((id) => evidenceKeyById.get(id) ?? id) } : {}),
-        ...(item.decisionRef ? { decisionRef: item.decisionRef } : {}),
-        ...(item.validFrom ? { validFrom: item.validFrom } : {}),
-        ...(item.validUntil ? { validUntil: item.validUntil } : {}),
-      }));
+      .filter((item) => ids.has(item.fromObjectId) && !dropReferencesTo.has(item.toObjectId))
+      .map((item) => {
+        const evidenceIds = item.evidenceIds.filter((id) => validEvidenceIds.has(id));
+        return {
+          fromKey: refOf(item.fromObjectId),
+          toKey: refOf(item.toObjectId),
+          type: item.type,
+          scopeKey: item.scopeKey,
+          ...(evidenceIds.length ? { evidenceKeys: evidenceIds.map((id) => evidenceKeyById.get(id) ?? id) } : {}),
+          ...(item.decisionRef ? { decisionRef: item.decisionRef } : {}),
+          ...(item.validFrom ? { validFrom: item.validFrom } : {}),
+          ...(item.validUntil ? { validUntil: item.validUntil } : {}),
+        };
+      });
     return {
       objects: objectInputs,
       ...(presentationInputs.length ? { presentations: presentationInputs } : {}),
@@ -6897,7 +7171,8 @@ export function normalizeToolArguments(toolName: string, input: Record<string, u
       if (args.path === undefined) {
         throw new ToolError('invalid_request', 'draft_read 需要参数 path（草稿 POSIX 相对路径）；metadataOnly/includeDeclarations 等为可选参数');
       }
-      const known = new Set(['path', 'offset', 'limit', 'metadataOnly', 'includeDeclarations', 'declarationClaimKey', 'declarationObjectKey']);
+      const known = new Set(['path', 'offset', 'limit', 'metadataOnly', 'includeDeclarations', 'declarationClaimKey', 'declarationObjectKey',
+        'lineStart', 'lineEnd', 'includeBaselineDiff', 'diffAgainstBaseline']);
       const unknown = Object.keys(args).filter((key) => !known.has(key));
       if (unknown.length) {
         // WP-G：模型期望的 includeCoverage 不存在——指向真实入口
@@ -6906,7 +7181,15 @@ export function normalizeToolArguments(toolName: string, input: Record<string, u
           throw new ToolError('invalid_request',
             'draft_read 无 includeCoverage 参数；覆盖项信息用 metadataOnly:true（返回本篇 sources 的 coverageItems：itemId/sourceId/disposition）或 includeDeclarations（含对象声明）；请改用上述真实参数名重试，完整契约可用 kb_tool_schema 查询');
         }
-        throw unrecognizedParamError('draft_read', 'path、offset、limit、metadataOnly、includeDeclarations、declarationClaimKey、declarationObjectKey', unknown);
+        throw unrecognizedParamError('draft_read', 'path、offset、limit、metadataOnly、includeDeclarations、declarationClaimKey、declarationObjectKey、lineStart、lineEnd、includeBaselineDiff', unknown);
+      }
+      // P2.3（W3）：diffAgainstBaseline 是 includeBaselineDiff 的等价别名。
+      if (args.diffAgainstBaseline !== undefined) {
+        if (args.includeBaselineDiff === undefined && typeof args.diffAgainstBaseline === 'boolean') {
+          args.includeBaselineDiff = args.diffAgainstBaseline;
+          notes.push('已把 diffAgainstBaseline 别名按 includeBaselineDiff 处理');
+        }
+        delete args.diffAgainstBaseline;
       }
       return { args, notes };
     }
@@ -6982,9 +7265,17 @@ export function normalizeToolArguments(toolName: string, input: Record<string, u
         if (args[key] !== undefined) { delete args[key]; ignored.push(key); }
       }
       if (ignored.length) notes.push(`已忽略参数 ${ignored.join('、')}（build_issues_list 始终返回最新 revision 的问题清单，不支持按 ID/revision 取历史）`);
+      // P1.3（W3）：path 是 targetPath 的别名（模型常按直觉填 path）。
+      if (args.path !== undefined) {
+        if (args.targetPath === undefined && typeof args.path === 'string') {
+          args.targetPath = args.path;
+          notes.push('已把 path 别名按 targetPath 处理');
+        }
+        delete args.path;
+      }
       const known = new Set(['targetPath']);
       const unknown = Object.keys(args).filter((key) => !known.has(key));
-      if (unknown.length) throw unrecognizedParamError('build_issues_list', 'targetPath（可选，按目标路径过滤）', unknown);
+      if (unknown.length) throw unrecognizedParamError('build_issues_list', 'targetPath（可选，按目标路径过滤；path 为其别名）', unknown);
       return { args, notes };
     }
     case 'kb_tool_schema': {
@@ -7511,6 +7802,39 @@ function normalizeCsvColumnCoordinate(value: unknown, index: number): number {
 
 /** kb_write_doc 的机械参数补全。只使用调用已声明的路径、来源、语义键与
  * selector；不推测对象类型、业务族、适用范围、来源事实或覆盖去向。 */
+/**
+ * P1.2（kb-build-optimization-v2 W3）：coverageUpdates 单项 itemIds 批量展开——
+ * `{ itemIds: [...], disposition, reason, ... }` 展开为每个 itemId 一条、其余
+ * 字段相同的更新（同去向批量裁定）。itemId 与 itemIds 互斥（服务端校验
+ * 恰好提供其一；两者都缺省时留给 write 侧自动生成 itemId）。纯函数。
+ */
+function expandCoverageItemIds(input: Record<string, unknown>, label: string): Array<Record<string, unknown>> {
+  if (input.itemIds === undefined) return [input];
+  if (input.itemId !== undefined) {
+    throw new ToolError('invalid_request', `${label} 的 itemId 与 itemIds 互斥：批量展开只传 itemIds，单项只传 itemId`);
+  }
+  const itemIds = input.itemIds;
+  if (!Array.isArray(itemIds) || itemIds.length === 0 || !itemIds.every((id) => typeof id === 'string' && id.length > 0)) {
+    throw new ToolError('invalid_request', `${label}.itemIds 必须是非空字符串数组（每个元素为已登记覆盖项的 itemId）`);
+  }
+  // F06（W5）：运行时上限与 tool-specs 的 maxItems: 200 对齐（绕过 schema 提示时服务端即时截断）。
+  if (itemIds.length > 200) {
+    throw new ToolError('invalid_request', `${label}.itemIds 一次最多展开 200 项（收到 ${itemIds.length}），请分批提交`);
+  }
+  const { itemIds: _ids, ...rest } = input;
+  return (itemIds as string[]).map((itemId) => ({ ...rest, itemId }));
+}
+
+function expandCoverageItemIdsAll(inputs: readonly unknown[]): Array<Record<string, unknown>> {
+  const expanded: Array<Record<string, unknown>> = [];
+  for (const [index, raw] of inputs.entries()) {
+    const input = asRecord(raw);
+    if (!input) throw new ToolError('invalid_request', `coverageUpdates[${index}] 必须是对象`);
+    expanded.push(...expandCoverageItemIds(input, `coverageUpdates[${index}]`));
+  }
+  return expanded;
+}
+
 function normalizeKbWriteDocArgs(
   args: Record<string, unknown>,
   existingClientKeys?: ReadonlySet<string>,
@@ -7586,10 +7910,12 @@ function normalizeKbWriteDocArgs(
   }
   if (Array.isArray(args.coverageUpdates)) {
     const coverageOrdinal = new Map<string, number>();
-    normalized.coverageUpdates = args.coverageUpdates.map((raw) => {
+    normalized.coverageUpdates = args.coverageUpdates.flatMap((raw) => {
       const coverage = asRecord(raw);
-      if (!coverage) return raw;
-      const copy: Record<string, unknown> = { ...coverage };
+      if (!coverage) return [raw];
+      // P1.2（W3）：itemIds 批量展开（与 kb_edit_doc 同一校验）。
+      return expandCoverageItemIds(coverage, 'coverageUpdates').map((expanded) => {
+      const copy: Record<string, unknown> = { ...expanded };
       if (copy.itemId === undefined) {
         const identity = canonicalPayloadHash({ sourceId: copy.sourceId, category: copy.category }, []);
         const ordinal = (coverageOrdinal.get(identity) ?? 0) + 1;
@@ -7599,6 +7925,7 @@ function normalizeKbWriteDocArgs(
         }, []).slice(0, 20)}`;
       }
       return copy;
+      });
     });
   }
   if (normalized.operationId === undefined) {

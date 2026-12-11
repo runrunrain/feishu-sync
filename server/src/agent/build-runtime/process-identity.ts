@@ -30,6 +30,8 @@
  * 能力边界（如实）：
  * - Windows 用同一份 CIM 快照读取 PID、父 PID 与出生时间。出生时间可与
  *   amagi 锚点比较以排除 PID 复用，不能提供稳定句柄或进程组证明。
+ *   readBirthIdentities 在 win32 返回同一份快照的 `win32:<ticks>` 令牌
+ *   （与 amagi 锚点/账本格式同源），供自动回收的逐信号 fresh 复核链使用。
  * - python3 缺失（未装 CLT）→ darwin 出生令牌不可得 → 同上降级。
  * - 本模块只读探测 + 可注入信号出口；不做任务状态调度。
  */
@@ -219,6 +221,25 @@ async function collectBirthTokens(
   return out;
 }
 
+/** Windows 出生令牌：同一份 CIM 快照的 CreationDate ticks（与 amagi 锚点
+ * `win32:<ticks>` 同源）。快照不可得或 CreationDate 缺失 → 该 pid 无令牌；
+ * 经 readBirthIdentities 的双采样一致性校验后才采信。 */
+async function collectWindowsBirthTokens(
+  pids: readonly number[],
+  deps: ProcessIdentityDeps,
+): Promise<Map<number, BirthToken>> {
+  const out = new Map<number, BirthToken>();
+  const table = await snapshotWindowsProcessTable(deps);
+  if (table === null) return out;
+  const wanted = new Set(pids);
+  for (const row of table) {
+    if (wanted.has(row.pid) && row.windowsCreationTicks !== undefined) {
+      out.set(row.pid, `win32:${row.windowsCreationTicks}`);
+    }
+  }
+  return out;
+}
+
 /**
  * 读取进程组身份（pgid/sid；封存组员的私有 session 前提验证用）。
  * - linux：/proc/<pid>/stat（括号后第 3/4 字段 pgrp/session）→ 真实 sid；
@@ -282,8 +303,10 @@ export async function readBirthIdentities(
   deps: ProcessIdentityDeps = {},
 ): Promise<Map<number, BirthToken>> {
   const platform = deps.platform ?? process.platform;
-  if (platform !== 'darwin' && platform !== 'linux') return new Map();
-  const probe = deps.probeBirthTokens ?? ((candidates: readonly number[]) => collectBirthTokens(candidates, deps, platform));
+  if (platform !== 'darwin' && platform !== 'linux' && platform !== 'win32') return new Map();
+  const probe = deps.probeBirthTokens ?? ((candidates: readonly number[]) => (platform === 'win32'
+    ? collectWindowsBirthTokens(candidates, deps)
+    : collectBirthTokens(candidates, deps, platform)));
   const selected = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 1))];
   if (selected.length === 0) return new Map();
   for (let attempt = 0; attempt < 3; attempt += 1) {

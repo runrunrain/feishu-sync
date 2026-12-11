@@ -36,7 +36,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { BuildActorStore, ReviewReceipt } from './build-actors.js';
+import type { BuildActorStore, IssueListRecord, ReviewReceipt } from './build-actors.js';
 import type { KnowledgeDraftFile } from '../agent/agent-tool-service.js';
 import type { RawSourceSnapshot } from './raw-source-snapshot.js';
 import { computeSnapshotHash } from './build-orchestration.js';
@@ -536,6 +536,141 @@ export function passReviewClosureForIssues(input: {
     }
   }
   return closed;
+}
+
+/** 未关闭 blocking 问题的原因分类（W4b：只做诊断，不参与任何门禁判定，也不
+ * 改变 openBlockingIssues 的 fail-closed 口径）。前四类对应关闭链的四道门槛：
+ * - no_pass_review_after_origin：没有任何有效 pass 回执覆盖问题路径；
+ * - candidate_unchanged_since_issue：登记以来正文与声明哈希未变（起始候选 =
+ *   当前候选），同候选上的 pass 按设计不能关闭 blocking；
+ * - pass_review_stale_for_current_candidate：有覆盖该路径的有效 pass，但绑定
+ *   的是旧候选（正文或声明在 pass 之后又变了）；
+ * - pass_review_unchecked_scope_non_empty：有精确绑定当前候选的 pass，但其
+ *   uncheckedScope 非空或 checkedDimensions 为空（不构成完整复核）。
+ * closure_not_eligible：构造上不可关闭——清单 gatePolicy 非 standard、问题
+ * 无法唯一归属路径、当前候选不可读；closed_by_pass_review：调用方传入的
+ * 问题其实已被 pass 关闭（用于发现调用方传入了已关闭问题）。 */
+export type UnclosedBlockingReason =
+  | 'no_pass_review_after_origin'
+  | 'candidate_unchanged_since_issue'
+  | 'pass_review_stale_for_current_candidate'
+  | 'pass_review_unchecked_scope_non_empty'
+  | 'closure_not_eligible'
+  | 'closed_by_pass_review';
+
+export interface UnclosedBlockingExplanation {
+  issueKey: string;
+  targetPath: string | null;
+  draftLocation: string | null;
+  reason: UnclosedBlockingReason;
+  /** 诊断细节（可直接进发布报告/日志）。 */
+  detail: string;
+  /** 诊断中核过的、覆盖该路径的 pass 回执 reviewId（便于日志关联）。 */
+  passReviewIds: string[];
+}
+
+/** 覆盖某路径的 pass 回执与当前候选的绑定状态（诊断用，判定顺序与
+ * passReviewClosureForIssues 一致）。 */
+type PassBindingState = 'binds_current' | 'stale_doc' | 'stale_declaration' | 'report_unbound' | 'incomplete_check';
+
+/** 逐个解释 blocking 问题为何仍处于 open（W4b）。输入清单问题与审查回执，
+ * 按 openBlockingIssues 的关闭链逐步归因：策略/归属/可读性 → 起始候选是否
+ * 漂移 → 是否有覆盖该路径的有效 pass → pass 是否绑定当前候选 → pass 是否
+ * 为完整复核。只读 staging（正文 + knowledge-draft + reviews/*.json），
+ * 不写任何文件；结果只用于诊断展示，发布门禁仍以 openBlockingIssues 为准。 */
+export function explainUnclosedBlockingIssues(input: {
+  stagingRoot: string;
+  gatePolicy: IssueListRecord['gatePolicy'];
+  receipts: readonly ReviewReceipt[];
+  issues: IssueListRecord['issues'];
+}): UnclosedBlockingExplanation[] {
+  const blocking = input.issues.filter((issue) => issue.severity === 'blocking');
+  if (blocking.length === 0) return [];
+  const draft = readCurrentKnowledgeDraft(input.stagingRoot);
+  const reviewsDir = path.join(input.stagingRoot, 'reviews');
+  const explain = (issue: IssueListRecord['issues'][number]): UnclosedBlockingExplanation => {
+    const base = { issueKey: issue.issueKey, targetPath: issue.targetPath, draftLocation: issue.draftLocation };
+    const ineligible = (detail: string): UnclosedBlockingExplanation =>
+      ({ ...base, reason: 'closure_not_eligible', detail, passReviewIds: [] });
+    if (input.gatePolicy !== 'standard') {
+      return ineligible(`清单门禁策略为 ${input.gatePolicy ?? '未标记'}，pass 复核不自动关闭 blocking`);
+    }
+    const docPath = issue.targetPath;
+    if (!docPath) return ineligible('问题无法唯一归属到路径（多路径回执且定位不含路径），不能被 pass 关闭');
+    const current = currentPathCandidateBinding(input.stagingRoot, docPath);
+    if (!current) return ineligible(`当前候选不可读（staging 缺 ${docPath} 正文或 knowledge-draft）`);
+
+    // 门槛 1：起始候选必须已漂移（与 BuildActorStore.blockingIssueOriginDrifted 同口径）
+    let drifted: boolean;
+    let originSource: string;
+    if (issue.originBinding) {
+      originSource = 'originBinding';
+      drifted = current.docHash !== issue.originBinding.docHash
+        || current.declarationHash !== issue.originBinding.declarationHash;
+    } else if (issue.fromReviewId) {
+      const origin = input.receipts.find((receipt) => receipt.reportId === issue.fromReviewId);
+      originSource = 'fromReviewId';
+      drifted = !!origin && reviewReceiptPathOriginDrifted({ stagingRoot: input.stagingRoot, receipt: origin, docPath });
+    } else {
+      originSource = 'none';
+      drifted = false;
+    }
+    if (!drifted) {
+      return { ...base, reason: 'candidate_unchanged_since_issue', passReviewIds: [],
+        detail: originSource === 'none'
+          ? '问题无起始候选绑定（originBinding/fromReviewId 均缺省），无法证明登记后已修订'
+          : `登记以来 ${docPath} 的正文与声明哈希未变（按 ${originSource} 判定），同候选上的 pass 不能关闭 blocking，需先修订` };
+    }
+
+    // 门槛 2~4：覆盖该路径的 pass 回执 → 报告绑定 → 候选绑定 → 完整复核
+    const covering = input.receipts.filter((receipt) => receipt.status === 'valid' && receipt.verdict === 'pass'
+      && !!receipt.scopePaths?.includes(docPath));
+    const invalidCovering = input.receipts.filter((receipt) => receipt.status !== 'valid'
+      && !!receipt.scopePaths?.includes(docPath)).length;
+    if (covering.length === 0) {
+      return { ...base, reason: 'no_pass_review_after_origin', passReviewIds: [],
+        detail: `没有有效 pass 回执覆盖 ${docPath}（${invalidCovering} 份覆盖该路径的回执已失效），需针对当前候选复审` };
+    }
+    const states: Array<{ receipt: ReviewReceipt; reviewId: string; state: PassBindingState }> = [];
+    for (const receipt of covering) {
+      const reviewId = receipt.reportId ?? receipt.reviewId;
+      const report = receipt.reportUnitId ? readReviewReportFile(reviewsDir, receipt.reportUnitId) : null;
+      if (!report || !receipt.reportId || report.reportId !== receipt.reportId
+        || report.draftHash !== receipt.draftHash || report.conclusion !== receipt.verdict) {
+        states.push({ receipt, reviewId, state: 'report_unbound' });
+        continue;
+      }
+      if (!receiptDeclarationMatchesCurrentDraft({ draft, receipt, sourceRefs: report.coverage?.sourceRefs ?? [] })) {
+        states.push({ receipt, reviewId, state: 'stale_declaration' });
+        continue;
+      }
+      if (receipt.dependencyHashes?.[`doc:${docPath}`] !== current.docHash) {
+        states.push({ receipt, reviewId, state: 'stale_doc' });
+        continue;
+      }
+      states.push({ receipt, reviewId, state: passReportExcludesIssue(report) ? 'incomplete_check' : 'binds_current' });
+    }
+    const passReviewIds = states.map((entry) => entry.reviewId);
+    const unbound = states.filter((entry) => entry.state === 'report_unbound');
+    if (unbound.length === states.length) {
+      return { ...base, reason: 'no_pass_review_after_origin', passReviewIds,
+        detail: `${unbound.length} 份 pass 回执覆盖 ${docPath}，但报告文件绑定不一致（被覆盖或删除），不能作为关闭证据` };
+    }
+    const bound = states.filter((entry) => entry.state === 'binds_current' || entry.state === 'incomplete_check');
+    if (bound.length === 0) {
+      const staleDoc = states.filter((entry) => entry.state === 'stale_doc');
+      const staleDecl = states.filter((entry) => entry.state === 'stale_declaration');
+      return { ...base, reason: 'pass_review_stale_for_current_candidate', passReviewIds,
+        detail: `覆盖 ${docPath} 的 pass 复核绑定旧候选（${staleDoc.length} 份正文已变、${staleDecl.length} 份声明已变），需针对当前候选重新复审` };
+    }
+    if (!bound.some((entry) => entry.state === 'binds_current')) {
+      return { ...base, reason: 'pass_review_unchecked_scope_non_empty', passReviewIds,
+        detail: `绑定当前候选的 pass 复核（${bound.map((entry) => entry.reviewId).join(', ')}）uncheckedScope 非空或 checkedDimensions 为空，不构成完整复核，阻断问题无法关闭` };
+    }
+    return { ...base, reason: 'closed_by_pass_review', passReviewIds,
+      detail: '已有精确绑定当前候选且 uncheckedScope 为空的完整 pass 复核，该问题应已关闭' };
+  };
+  return blocking.map(explain);
 }
 
 export interface AuthorityReviewSelection {

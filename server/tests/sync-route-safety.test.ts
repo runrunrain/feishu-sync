@@ -177,6 +177,138 @@ describe('POST /api/sync P0 safety gate', () => {
 });
 
 // ---------------------------------------------------------------------------
+// P0.1（B4 守卫缺口）：标准库构建活跃期的同步写盘互斥
+// ---------------------------------------------------------------------------
+
+describe('kb_build_active guard (P0.1)', () => {
+  const activeBuild = { id: 'b_active', status: 'running' };
+  const sheetRecord = {
+    objToken: 'sheet-token', objType: 'sheet', title: '表格', cloudDeleted: 0,
+    localMdPath: 'sheets/x.md', localRelPath: 'sheets/x.md', wikiNodeToken: 'wn-sheet-1',
+    customFolderId: null, watchedRootId: 'root-1', lastSyncedAt: null,
+  };
+
+  it('POST /api/sync apply=true 在构建活跃时 409 kb_build_active，且不触达同步引擎', async () => {
+    const temporaryRoot = createTempDirectory('feishu-sync-route-active-');
+    const knowledgeBaseRoot = path.join(temporaryRoot, 'knowledge-base');
+    const operationManifestDir = path.join(temporaryRoot, 'operations');
+    fs.mkdirSync(knowledgeBaseRoot, { recursive: true });
+    let fetches = 0;
+    const app = buildApp({
+      configManager: { load: async () => makeConfig(knowledgeBaseRoot, operationManifestDir) },
+      larkCliClient: {
+        fetchDocumentMarkdown: async () => {
+          fetches += 1;
+          return { data: { document: { content: '# hi\n', images: [], attachments: [], sheets: [], url: '' } } };
+        },
+      },
+      localMapStore: {
+        getActiveKbBuild: () => activeBuild,
+        getDocumentByObjToken: () => null,
+        upsertDocument: () => undefined,
+        markDocumentSynced: () => undefined,
+        logSync: () => undefined,
+      },
+    });
+
+    const response = await app.fetch(new Request('http://x/api/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ documents: [document], options: { apply: true, confirmation: 'APPLY' } }),
+    }));
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'kb_build_active' });
+    expect(fetches).toBe(0);
+  });
+
+  it('POST /api/sync apply=false 预览在构建活跃时仍放行（200 dry-run）', async () => {
+    const temporaryRoot = createTempDirectory('feishu-sync-route-active-dry-');
+    const knowledgeBaseRoot = path.join(temporaryRoot, 'knowledge-base');
+    const operationManifestDir = path.join(temporaryRoot, 'operations');
+    const app = buildApp({
+      configManager: { load: async () => makeConfig(knowledgeBaseRoot, operationManifestDir) },
+      larkCliClient: {},
+      localMapStore: {
+        getActiveKbBuild: () => activeBuild,
+        getAllDocuments: () => [],
+      },
+    });
+
+    const response = await app.fetch(new Request('http://x/api/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ documents: [document], options: { enableLLM: false, fullSync: false, apply: false } }),
+    }));
+
+    expect(response.status).toBe(200);
+    expect((await response.json()).mode).toBe('dry-run');
+    expect(fs.existsSync(knowledgeBaseRoot)).toBe(false);
+  });
+
+  it('POST /api/sync/refresh-sheet 在构建活跃时 409 kb_build_active，且不触达云端读取', async () => {
+    const temporaryRoot = createTempDirectory('feishu-sync-route-sheet-active-');
+    const knowledgeBaseRoot = path.join(temporaryRoot, 'knowledge-base');
+    let getNodeCalls = 0;
+    const app = buildApp({
+      configManager: { load: async () => makeConfig(knowledgeBaseRoot, temporaryRoot) },
+      larkCliClient: {
+        getNode: async () => {
+          getNodeCalls += 1;
+          return { obj_token: 'sheet-token', obj_type: 'sheet', obj_edit_time: 1, title: '表格', parent_node_token: 'root-1' };
+        },
+      },
+      localMapStore: {
+        getActiveKbBuild: () => activeBuild,
+        getDocumentByObjToken: () => sheetRecord,
+        isSyncBlocked: () => false,
+      },
+    });
+
+    const response = await app.fetch(new Request('http://x/api/sync/refresh-sheet', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ objToken: 'sheet-token' }),
+    }));
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'kb_build_active' });
+    expect(getNodeCalls).toBe(0);
+  });
+
+  it('POST /api/sync/refresh-sheet 无活跃构建时不被守卫拦截（进入云端身份核对）', async () => {
+    const temporaryRoot = createTempDirectory('feishu-sync-route-sheet-idle-');
+    const knowledgeBaseRoot = path.join(temporaryRoot, 'knowledge-base');
+    let getNodeCalls = 0;
+    const app = buildApp({
+      configManager: { load: async () => makeConfig(knowledgeBaseRoot, temporaryRoot) },
+      larkCliClient: {
+        // 身份不匹配 → 既有 409 cloud_identity_changed，证明请求已越过构建守卫
+        getNode: async () => {
+          getNodeCalls += 1;
+          return { obj_token: 'other-token', obj_type: 'sheet', obj_edit_time: 1, title: '表格', parent_node_token: 'root-1' };
+        },
+      },
+      localMapStore: {
+        getActiveKbBuild: () => null,
+        getDocumentByObjToken: () => sheetRecord,
+        isSyncBlocked: () => false,
+      },
+    });
+
+    const response = await app.fetch(new Request('http://x/api/sync/refresh-sheet', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ objToken: 'sheet-token' }),
+    }));
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'cloud_identity_changed' });
+    expect(getNodeCalls).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 知识库根目录前置校验（2026-10 首次配置引导）
 // ---------------------------------------------------------------------------
 

@@ -17,7 +17,9 @@
  *   均为引用占位）。
  * - 冻结必要引用进 guard envelope（FrozenDispatchConfig.integrity），不落盘、
  *   不进日志；包校验复用现有全量内容哈希（computePackageContentHash，
- *   3545 文件/≈82MiB 实测 ≈150ms，逐次派发可承受）。
+ *   3545 文件/≈82MiB 实测 ≈150ms）。P0.3（kb-build-optimization-v2）起该函数
+ *   内置逐文件 BigInt Stat 指纹增量缓存：冻结包未变时不重读文件字节，输出值与
+ *   全量重算恒等；symlink/超预算/新增/删除/篡改照常逐次检出（零放宽）。
  *
  * 边界：文件围栏/哈希核验不是 OS 沙箱——同 uid 外部可信代码仍可物理改盘；
  * 本模块保证的是「派发时刻磁盘冻结面与启动冻结引用一致，否则拒绝派发」。
@@ -30,7 +32,8 @@ import { isAbsolute } from 'node:path';
 
 /** 包全量内容哈希计算器（server 侧注入 amagi-package.computePackageContentHash；
  * 注入而非相对 import——本模块需保持单文件可加载性（pi/jiti 不解析 .js→.ts
- * 相对引用），walker 唯一实现仍在 amagi-package.ts，不复制）。 */
+ * 相对引用），walker 唯一实现仍在 amagi-package.ts，不复制）。注入的函数自带
+ * 进程内 Stat 指纹缓存：同一包根未变更时不再读文件字节，结果与全量重算恒等。 */
 export type PackageContentHasher = (packageRoot: string) => { contentHash: string };
 
 /** 完整性引用形状版本（与 DISPATCH_GUARD_SCHEMA_VERSION 独立演进）。 */
@@ -182,7 +185,8 @@ export function validateRuntimeIntegrityRefs(refs: RuntimeIntegrityRefs): string
 // ── 派发前重核验（Leader 进程内：tool_call 钩子逐次调用）──────────────────
 
 /**
- * 重核验磁盘冻结面与冻结引用一致（fs 同步读 + 全量包哈希，实测 ≈150ms）：
+ * 重核验磁盘冻结面与冻结引用一致（fs 同步读 + 包内容哈希；包未变更时命中
+ * amagi-package 的 Stat 指纹缓存，免 82MiB 字节重读）：
  * 1) amagi.json/models.json/mcp.json 逐字节比对期望渲染；
  * 2) settings.json 字段感知比对（retry 容忍；未知/漂移字段一律拒）；
  * 3) child-policy 文件存在且内容 sha256 = 冻结值（文件名与内容哈希互相印证）；

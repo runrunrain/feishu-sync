@@ -476,17 +476,22 @@ export function verifyEvidence(input: EvidenceVerificationInput): EvidenceVerifi
     return { ok: false, code: 'kb_evidence_unresolved', message: `resourceHash 对账失败: ${evidence.sourceRef.resourceHash} ≠ ${resource.resourceHash}` };
   }
   // readReceiptId：提供时必须命中本 build 回执登记，且范围覆盖 selector。
+  // P1.3（W3）：回执类失败附上同资源已登记回执与行区间（≤8 张，覆盖所选
+  // 范围者优先），作者可直接改填正确回执 ID 或确认需补读。
   let receipt: EvidenceReadReceipt | null = null;
   if (evidence.readReceiptId !== undefined) {
     const found = input.receipts.find((candidate) => candidate.readReceiptId === evidence.readReceiptId);
+    const registeredHint = describeRegisteredReceipts({
+      receipts: input.receipts, sourceId: resource.sourceId, resourceId: resource.resourceId, selector: evidence.selector,
+    });
     if (!found) {
-      return { ok: false, code: 'kb_evidence_unresolved', message: `readReceiptId 不在本构建回执登记（伪造或跨构建引用）: ${evidence.readReceiptId}` };
+      return { ok: false, code: 'kb_evidence_unresolved', message: `readReceiptId 不在本构建回执登记（伪造或跨构建引用）: ${evidence.readReceiptId}${registeredHint}` };
     }
     if (found.resourceId !== resource.resourceId) {
-      return { ok: false, code: 'kb_evidence_unresolved', message: `回执资源不符: 回执 ${found.resourceId} ≠ 证据 ${resource.resourceId}` };
+      return { ok: false, code: 'kb_evidence_unresolved', message: `回执资源不符: 回执 ${found.resourceId} ≠ 证据 ${resource.resourceId}${registeredHint}` };
     }
     const rangeCheck = selectorWithinReceipt(resource, evidence.selector, found);
-    if (!rangeCheck.ok) return rangeCheck;
+    if (!rangeCheck.ok) return { ...rangeCheck, message: `${rangeCheck.message}${registeredHint}` };
     receipt = found;
   }
   const resolution = resolveSelector(resource, evidence.selector);
@@ -537,6 +542,45 @@ function selectorWithinReceipt(
 /** 便捷：按内容构造资源哈希（与 raw_read 回执资源表同公式）。 */
 export function contentResourceHash(content: string): string {
   return resourceHashOf(content);
+}
+
+/**
+ * P1.3（kb-build-optimization-v2 W3）：回执类失败的修复提示——列出本构建
+ * 已对同一资源登记的合法读回执与覆盖行区间摘要（最多 maxSegments 段，覆盖
+ * 所选 selector 的回执排在最前）。适用于「readReceiptId 不在本构建回执
+ * 登记」（如误抄上一构建的 krr_stage_*）与「selector 超出回执范围」：作者
+ * 据此直接改填正确回执 ID，或确认确实未读再按建议补读。纯函数、无 IO；
+ * 只生成提示文本，不改任何登记判定。
+ */
+export function describeRegisteredReceipts(input: {
+  receipts: readonly EvidenceReadReceipt[];
+  sourceId: string;
+  resourceId: string;
+  /** 行定位类 selector（text_span）：用于标注哪张回执已覆盖所选范围 */
+  selector?: EvidenceSelector;
+  maxSegments?: number;
+}): string {
+  const maxSegments = Math.max(1, input.maxSegments ?? 8);
+  const ofResource = input.receipts.filter((receipt) => receipt.resourceId === input.resourceId);
+  const lineRange = (receipt: EvidenceReadReceipt): string => `行 ${receipt.lineStart}-${receipt.lineEnd}`;
+  const covers = (receipt: EvidenceReadReceipt): boolean => input.selector?.kind === 'text_span'
+    && receipt.lineStart <= input.selector.lineStart && receipt.lineEnd >= input.selector.lineEnd;
+  const ordered = [...ofResource].sort((a, b) => Number(covers(b)) - Number(covers(a))
+    || a.lineStart - b.lineStart || a.lineEnd - b.lineEnd);
+  if (ordered.length === 0) {
+    const sourcePrefix = `${input.sourceId}#`;
+    const others = [...new Set(input.receipts
+      .filter((receipt) => receipt.resourceId.startsWith(sourcePrefix))
+      .map((receipt) => receipt.resourceId))];
+    return `；本构建尚未对资源 ${input.resourceId} 登记任何读回执（同源其它资源已登记 ${others.length} 个：${others.length ? `${others.slice(0, 4).join('、')}${others.length > 4 ? ' 等' : ''}` : '无'}）——该范围须先按上述建议读取后才能引用`;
+  }
+  const shown = ordered.slice(0, maxSegments).map((receipt) =>
+    `${receipt.readReceiptId}[${lineRange(receipt)}]${covers(receipt) ? '（已覆盖所选范围）' : ''}`);
+  const covering = ordered.filter((receipt) => covers(receipt)).length;
+  return `；本构建已对资源 ${input.resourceId} 登记的读回执共 ${ordered.length} 张${ordered.length > maxSegments ? `（列前 ${maxSegments} 张，覆盖所选范围者优先）` : ''}：${shown.join('、')}`
+    + (covering > 0
+      ? '——其中已标注回执覆盖所选范围，直接把 readReceiptId 改为该回执 ID 即可，无需重读'
+      : '——以上回执均未完整覆盖所选范围，须按上述建议补读');
 }
 
 /** WP-E（E1）：selector 规范化身份键——全字段有序序列化，用于「继承证据

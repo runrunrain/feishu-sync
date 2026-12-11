@@ -85,6 +85,22 @@ describe('progressive source snapshot', () => {
     expect(snapshot.get('new')?.contentHash).toBe(liveNew.contentHash);
   });
 
+  it('retains the published bytes when a carried source changes after preflight', () => {
+    const { sourceRoot, releaseRoot, manifest, combined, liveNew } = fixture();
+    const csvFile = path.join(sourceRoot, 'old.csv');
+    // The carried source was identical to CURRENT at preflight. The raw files
+    // now contain a newer export, but the new document only promotes "new".
+    const live = RawSourceSnapshot.fromEntries([...manifest.sourceSnapshot, liveNew], {
+      sheetCsvPaths: token => token === 'old' ? [csvFile] : [],
+    });
+    const snapshot = progressiveSourceSnapshot({ entries: [...manifest.sourceSnapshot, liveNew], live, manifest,
+      releaseRoot, sourceContents: { old: combined }, promotedSources: new Set(['new']) });
+    expect(captureSourceContents(snapshot, sourceRoot)).toEqual({ old: combined, new: 'Reviewed new rules\n' });
+    fs.writeFileSync(path.join(sourceRoot, 'new.md'), 'Changed after review\n');
+    expect(() => captureSourceContents(snapshot, sourceRoot)).toThrow(
+      expect.objectContaining({ code: 'source_changed_during_build' }));
+  });
+
   it('refuses altered immutable evidence bytes before publication', () => {
     const { releaseRoot, manifest, live, combined, liveNew } = fixture();
     fs.appendFileSync(path.join(releaseRoot, 'evidence-resources.json'), ' ');

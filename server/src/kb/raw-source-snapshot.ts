@@ -9,6 +9,11 @@
  * 失败标 error 时，已有本地版本仍是合法原始源。
  *
  * 原始库在全链路只有读操作；读取时校验 realpath 围栏与 sha256。
+ *
+ * P0.1b：发布快照的「冻结基准回退」视图（snapshotWithFrozenBaseline）——
+ * 本轮未被任何新写/晋升文档引用、且基准 release 存有不可变 sourceContents
+ * 的纯沿用源，在构建期间被外部修改时不抛 source_changed_during_build，
+ * 改为返回基准冻结内容；工作集与本轮引用源的安全底线不变。
  */
 
 import crypto from 'node:crypto';
@@ -17,6 +22,10 @@ import path from 'node:path';
 import { isPathInside, PathGuardError, resolveInside } from '../agent/path-guard.js';
 import type { DocumentRecord } from '../types/index.js';
 import type { RawSourceSnapshotEntry } from '../types/agent-knowledge.js';
+
+// 快照条目类型的权威出口在 types/agent-knowledge；此处转发供 kb 层同款导入
+// （publish-readiness 等兄弟模块按 raw-source-snapshot 导入该类型）。
+export type { RawSourceSnapshotEntry };
 
 /** 判断一行是否有成功本地版本的基线证据。 */
 export function hasSuccessfulLocalVersion(record: DocumentRecord): boolean {
@@ -245,4 +254,60 @@ export class RawSourceSnapshot {
     }
     return { content: fs.readFileSync(targetReal, 'utf-8'), realPath: targetReal, entry, attachments };
   }
+}
+
+/** 冻结基准内容（与 progressive-source-snapshot.ts 的 FrozenSource 同形）。 */
+export interface FrozenSourceContent {
+  content: string;
+  attachments: Array<{ path: string; content: string }>;
+}
+
+/**
+ * 发布快照的只读「冻结基准回退」视图（与 progressive-source-snapshot.ts 阶段
+ * 发布同一语义）：
+ * - frozenTokens：已确认磁盘与冻结哈希不一致、直接回退基准内容的源；
+ * - eligibleTokens：允许回退的源（必须是本轮不依赖磁盘现状的纯沿用源）；
+ *   其余源（工作集、本轮新写/晋升文档引用的源）照常实时读盘校验，漂移即抛
+ *   source_changed_during_build；
+ * - freeze(token)：从基准 release 取冻结内容；返回 null 表示基准内容不可得
+ *   （无法回退）→ 原样抛出磁盘校验错误（fail-closed）。
+ * 返回的 entry 仍是快照冻结条目（豁免源的冻结哈希 == 基准哈希），因此发布
+ * manifest.sourceSnapshot 与 sourceContents 自洽。
+ */
+export function snapshotWithFrozenBaseline(input: {
+  snapshot: RawSourceSnapshot;
+  eligibleTokens: ReadonlySet<string>;
+  frozenTokens?: ReadonlySet<string>;
+  releaseRoot: string;
+  freeze: (objToken: string) => FrozenSourceContent | null;
+}): RawSourceSnapshot {
+  const frozen = new Map<string, FrozenSourceContent>();
+  const freeze = (token: string): FrozenSourceContent | null => {
+    const content = input.freeze(token);
+    if (content) frozen.set(token, content);
+    return content;
+  };
+  for (const token of input.frozenTokens ?? []) {
+    if (input.eligibleTokens.has(token)) freeze(token);
+  }
+  const frozenRealPath = path.join(input.releaseRoot, 'source-contents.json');
+  return new class extends RawSourceSnapshot {
+    override readVerified(root: string, token: string) {
+      const entry = this.get(token);
+      if (!entry) throw new PathGuardError('not_found', `objToken 不在快照内: ${token}`);
+      const prior = frozen.get(token);
+      if (prior) return { ...prior, realPath: frozenRealPath, entry };
+      try {
+        return input.snapshot.readVerified(root, token);
+      } catch (error) {
+        // 评估后、读取前才漂移的纯沿用源：同样回退基准冻结内容（仅当基准哈希
+        // 与冻结哈希一致——否则该源不在 eligibleTokens 内，原样抛出）。
+        if (!(error instanceof PathGuardError) || error.code !== 'source_changed_during_build'
+          || !input.eligibleTokens.has(token)) throw error;
+        const baseline = freeze(token);
+        if (!baseline) throw error;
+        return { ...baseline, realPath: frozenRealPath, entry };
+      }
+    }
+  }(input.snapshot.entries);
 }

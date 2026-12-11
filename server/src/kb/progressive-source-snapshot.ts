@@ -14,6 +14,7 @@ import { contentResourceHash, verifyEvidence, type EvidenceResource } from './ev
 import type { EvidenceResourcesFile } from './knowledge-compiler.js';
 import type { ImageEvidencePayload } from './evidence-resources.js';
 import type { SourceContents } from './kb-version-store.js';
+import { PathGuardError } from '../agent/path-guard.js';
 import { RawSourceSnapshot } from './raw-source-snapshot.js';
 
 export interface FrozenSource {
@@ -84,8 +85,14 @@ export function frozenSourcesFromRelease(input: {
   sourceContents: SourceContents;
   tokens: ReadonlySet<string>;
   skipUnavailable?: boolean;
+  verifyUnindexed?: boolean;
 }): Map<string, FrozenSource> {
   if (input.tokens.size === 0) return new Map();
+  const verifyUnindexed = (entry: RawSourceSnapshotEntry, content: string) => {
+    if (input.verifyUnindexed && contentResourceHash(content) !== entry.contentHash) {
+      throw new Error(`阶段发布无法核验未登记区段的基准来源：${entry.objToken}`);
+    }
+  };
   const indexPath = path.join(input.releaseRoot, 'evidence-resources.json');
   const expectedHash = input.manifest.evidence?.hash;
   if (!expectedHash) {
@@ -95,11 +102,13 @@ export function frozenSourcesFromRelease(input: {
     const frozen = new Map<string, FrozenSource>();
     for (const token of input.tokens) {
       const combined = input.sourceContents[token];
-      if (!input.manifest.sourceSnapshot.some((entry) => entry.objToken === token) || typeof combined !== 'string'
+      const entry = input.manifest.sourceSnapshot.find((entry) => entry.objToken === token);
+      if (!entry || typeof combined !== 'string'
         || combined.includes('\n\n--- CSV 1 ---\n')) {
         if (input.skipUnavailable) continue;
         throw new Error(`阶段发布缺少基准来源证据区段：${token}`);
       }
+      verifyUnindexed(entry, combined);
       frozen.set(token, { content: combined, attachments: [] });
     }
     return frozen;
@@ -124,6 +133,7 @@ export function frozenSourcesFromRelease(input: {
     // carried source without evidence still has its exact combined bytes in
     // source-contents.json; accept that as text only when no CSV split is needed.
     if (resources.length === 0 && !combined.includes('\n\n--- CSV 1 ---\n')) {
+      verifyUnindexed(entry, combined);
       return { content: combined, attachments: [] };
     }
     if (text.length !== 1) throw new Error(`阶段发布缺少基准来源正文区段：${token}`);
@@ -190,11 +200,12 @@ export function progressiveSourceSnapshot(input: {
     return !input.promotedSources.has(entry.objToken) && current?.contentHash !== entry.contentHash;
   }).map((entry) => entry.objToken));
   if (frozenTokens.size && (!input.manifest || !input.releaseRoot)) throw new Error('阶段发布缺少基准版本');
-  const frozen = frozenTokens.size
-    ? frozenSourcesFromRelease({ releaseRoot: input.releaseRoot!, manifest: input.manifest!, sourceContents: input.sourceContents, tokens: frozenTokens })
-    : new Map<string, FrozenSource>();
-  const baseKnowledgePath = input.releaseRoot && path.join(input.releaseRoot, 'knowledge.json');
-  if (frozen.size && baseKnowledgePath && fs.existsSync(baseKnowledgePath)) {
+  const freeze = (tokens: ReadonlySet<string>, verifyUnindexed = false): Map<string, FrozenSource> => {
+    if (tokens.size === 0) return new Map();
+    const frozen = frozenSourcesFromRelease({ releaseRoot: input.releaseRoot!, manifest: input.manifest!,
+      sourceContents: input.sourceContents, tokens, verifyUnindexed });
+    const baseKnowledgePath = path.join(input.releaseRoot!, 'knowledge.json');
+    if (!fs.existsSync(baseKnowledgePath)) return frozen;
     const knowledge = JSON.parse(fs.readFileSync(baseKnowledgePath, 'utf8')) as { evidence?: Array<{ sourceRef?: { sourceId?: string }; selector?: { kind?: string } }> };
     const indexed = input.manifest?.evidence?.hash
       ? new Set<string>(JSON.parse(fs.readFileSync(path.join(input.releaseRoot!, 'evidence-resources.json'), 'utf8'))
@@ -206,14 +217,30 @@ export function progressiveSourceSnapshot(input: {
           && item.selector?.kind !== 'media_region')))) {
       throw new Error('阶段发布缺少冻结证据，或包含尚不支持的工作簿证据');
     }
-  }
+    return frozen;
+  };
+  const frozen = freeze(frozenTokens);
+  const baselineById = new Map(baseEntries.map(entry => [entry.objToken, entry]));
   return new class extends RawSourceSnapshot {
     override readVerified(root: string, token: string) {
       const entry = this.get(token);
       if (!entry) throw new Error(`阶段发布来源不在快照内：${token}`);
       const prior = frozen.get(token);
       if (prior) return { ...prior, realPath: path.join(input.releaseRoot!, 'source-contents.json'), entry };
-      const current = input.live.readVerified(root, token);
+      let current: ReturnType<RawSourceSnapshot['readVerified']>;
+      try {
+        current = input.live.readVerified(root, token);
+      } catch (error) {
+        // A carried source may still match CURRENT at preflight and drift
+        // before the stage reads it. Only the exact published bytes can
+        // stand in for that source. Newly promoted sources must verify live.
+        if (!(error instanceof PathGuardError) || error.code !== 'source_changed_during_build'
+          || input.promotedSources.has(token) || baselineById.get(token)?.contentHash !== entry.contentHash
+          || !input.manifest || !input.releaseRoot) throw error;
+        const baseline = freeze(new Set([token]), true).get(token)!;
+        frozen.set(token, baseline);
+        return { ...baseline, realPath: path.join(input.releaseRoot, 'source-contents.json'), entry };
+      }
       if (current.entry.contentHash !== entry.contentHash) throw new Error(`阶段发布来源版本不一致：${token}`);
       return { ...current, entry };
     }

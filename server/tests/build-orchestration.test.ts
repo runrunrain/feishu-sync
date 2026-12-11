@@ -660,7 +660,7 @@ describe('buildSpecFromConfig 冻结（B 案 §8）', () => {
       buildId: 'b1', snapshotEntries: entries, baseReleaseId: null,
       standardKb: { ...standardKb, buildConcurrency: undefined },
     });
-    expect(fallback.concurrency).toBe(2);
+    expect(fallback.concurrency).toBe(4); // W2 P2.1：默认并发 2→4
     // 密钥不入记录：roles 只含预设引用
     expect(JSON.stringify(spec.roles)).not.toContain('apiKey');
     expect(JSON.stringify(spec.roles)).not.toContain('sk-');

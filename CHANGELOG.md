@@ -8,6 +8,25 @@
 
 ## [Unreleased]
 
+## [0.4.37] - 2026-12-11
+
+### Added
+
+- 标准库构建进行中，同步落盘（`POST /api/sync` apply）与刷新工作簿返回 409 `kb_build_active`，避免构建期间改写原始源导致冻结快照漂移；预览与只读检测不受影响。
+- `kb_edit_doc` 支持纯声明模式（`patches` 可省略），新增 `retireObjects` 清退证据全部来自失效来源的对象、`pruneMissingSources` 剔除标准头中的失效来源，`coverageUpdates.itemIds` 批量展开。
+- 写作方交接时，本人分配路径上仍有未触碰的阻断问题则返回 409 `kb_blocking_issue_untouched`，可写入 `openIssues` 或以 `acknowledgeUnchangedIssues` 显式确认。
+- `task_resume` 对无可续接会话的死句柄返回 `dispatch_resume_session_unavailable` 并给出改派路径；已持有输出分配时可经 `build_assign_output` 的 `revisionFallback: session_unavailable` 接管。
+- `draft_read` 支持绝对行窗口与 `includeBaselineDiff`；`raw_csv_find` 参数错误时内联可用 `resourceId` 清单；`build_issues_list` 支持 `targetPath` 过滤。
+
+### Changed
+
+- 阻断问题只认「精确绑定当前候选 + `uncheckedScope` 空 + `checkedDimensions` 非空」的完整独立 pass 复核，并按归因给出处置建议；作者自述不构成关闭。
+- 多篇同时就绪时阶段发布合并为一次晋升，批次校验不通过时回退逐篇隔离；最终发布对纯沿用源的磁盘变化只记警告，工作集与本轮引用源仍严格阻断；待发布源字节变化时中止该候选并自动发起新构建。
+- 标准门禁的增量构建把完全未触及的纯沿用文档上的历史声明级问题降级为警告，本轮触及面内与结构性问题维持阻断。
+- Windows 残留进程对账改用 `Win32_Process` 的 PID、父 PID、创建时间与命令行做作用域解析；父 PID 残留按 PID 复用与退出记录排除，证明不了即保留 unconfirmed。
+- 构建并发 `buildConcurrency` 默认值由 2 调整为 4，保留槽改为弹性（审查已在途时新写作可放满额）；子任务连续失败进入退避冷却（15s→30s→60s，成功即清零）。
+- 性能：amagi 包内容哈希按 lstat 指纹增量缓存；staging 草稿指纹缓存与源验证 3s TTL 短缓存；身份 pending 短等待（≤3s）后再下发工具面。
+
 ## [0.4.36] - 2026-12-03
 
 ### Fixed

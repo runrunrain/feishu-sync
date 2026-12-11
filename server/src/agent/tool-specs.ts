@@ -188,7 +188,7 @@ export const DRAFT_LIST_SPEC: AgentToolSpec = {
 export const DRAFT_READ_SPEC: AgentToolSpec = {
   name: 'draft_read',
   label: '草稿阅读',
-  description: '按路径读取本构建 staging 中的草稿文档（不含 server 生成头）；metadataOnly=true 可低成本读取来源、覆盖项与编辑哈希，修订已登记知识对象的文档时可请求现有声明。',
+  description: '按路径读取本构建 staging 中的草稿文档（不含 server 生成头）；metadataOnly=true 可低成本读取来源、覆盖项与编辑哈希，修订已登记知识对象的文档时可请求现有声明。修订与局部复核可传 lineStart/lineEnd 只取指定行区间；includeBaselineDiff 附相对已发布正式版的变更摘要。',
   parameters: {
     type: 'object',
     properties: {
@@ -202,6 +202,10 @@ export const DRAFT_READ_SPEC: AgentToolSpec = {
       includeDeclarations: { type: 'boolean', description: '附上此文档的知识对象、稳定 clientKey 与关联声明，供修订时保留对象身份和证据登记' },
       declarationClaimKey: string('可选：只返回含此 claimKey 的对象、该断言及其证据；自动启用 includeDeclarations，审查单个疑点时避免整篇声明过大'),
       declarationObjectKey: string('可选：includeDeclarations=true 时按稳定 clientKey 或 objectId 只返回此对象的完整声明；先读摘要再按对象读取'),
+      // P2.2/P2.3（kb-build-optimization-v2 W3）：行区间窗口与基准 diff 摘要。
+      lineStart: integer('可选：行区间窗口起始行（1 起始，行号口径与默认返回一致，首行 # 标题为第 1 行）。传入时只返回 [lineStart, lineEnd] 绝对行区间，首行注明 lines X-Y of 总行数；不与 offset/limit 分页、metadataOnly 同用', 1),
+      lineEnd: integer('可选：行区间结束行（1 起始闭区间；缺省到草稿末行；超过总行数按总行数截断）', 1),
+      includeBaselineDiff: { type: 'boolean', description: '可选：附上相对当前已发布正式版（CURRENT，无阶段发布时即本构建基线）同路径文档的紧凑变更摘要——增删行数、变更行段、变更标题与有界 diff，便于定向复核。无基准文档时注明无对照。diffAgainstBaseline 为等价别名' },
     },
     // R4 复审：不再 required path（docPath/paths 别名须能到达服务端）；
     // 缺失时的精确错误由 normalizeToolArguments 给出。
@@ -432,6 +436,7 @@ export const KB_WRITE_DOC_SPEC: AgentToolSpec = {
           type: 'object',
           properties: {
             itemId: string('可选；省略时 server 按来源、分类和同组序号生成稳定 ID。修订时若会插入/重排同类覆盖项，应显式给稳定 itemId'),
+            itemIds: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'string', minLength: 1 }, description: '可选：批量同去向展开——为每个 itemId 生成一条与本项 sourceId/category/disposition/reason 相同的覆盖项；与 itemId 互斥（服务端校验恰好提供其一）' },
             sourceId: string('来源 objToken（须在快照内）'),
             category: string('分类（如 formula/exception/conflict）'),
             importance: { type: 'string', enum: ['important', 'normal'], description: '重要性（重要项无去向阻止发布）' },
@@ -989,7 +994,7 @@ export const KB_READ_BATCH_SPEC: AgentToolSpec = {
 export const KB_EDIT_DOC_SPEC: AgentToolSpec = {
   name: 'kb_edit_doc',
   label: '局部编辑草稿',
-  description: `对已有草稿做局部修改：服务端定位替换区间、继承未变声明（对象/断言/证据/呈现/关系自动平移坐标）。evidenceClaimsAdd 只追加新证据，evidenceSelectorUpdates 只替换已有证据范围；coverageUpdates 按稳定 itemId 修覆盖去向；objectMerges 把本篇重复对象并入已有后继对象，由服务端移除旧对象及其证据并把覆盖映射转向后继，无需手填整篇声明。至少提供一项更新。所有证据仍经冻结来源、读回执与声明解引用校验；修改使旧审查失效。expectedContentHash 不符需重读后重提。operationId 可省略，由 server 按载荷生成稳定幂等键；回执丢失时原样重放。对象拆分或断言结构变化仍用 kb_write_doc 显式重申。`,
+  description: `对已有草稿做局部修改：服务端定位替换区间、继承未变声明（对象/断言/证据/呈现/关系自动平移坐标）。evidenceClaimsAdd 只追加新证据，evidenceSelectorUpdates 只替换已有证据范围；coverageUpdates 按稳定 itemId 修覆盖去向；objectMerges 把本篇重复对象并入已有后继对象，由服务端移除旧对象及其证据并把覆盖映射转向后继，无需手填整篇声明。至少提供一项更新。所有证据仍经冻结来源、读回执与声明解引用校验；修改使旧审查失效。expectedContentHash 不符需重读后重提。operationId 可省略，由 server 按载荷生成稳定幂等键；回执丢失时原样重放。对象拆分或断言结构变化仍用 kb_write_doc 显式重申。patches 省略或为空时进入纯声明模式：不改正文，只应用声明增量（evidenceClaimsAdd / evidenceSelectorUpdates / coverageUpdates / objectMerges / retireObjects / pruneMissingSources），至少提供一项，否则 invalid_request。retireObjects 清退证据来源已不在当前构建快照（或支撑已移除并给出理由）的本篇对象，服务端连同其断言、证据、入边与覆盖映射一并移除并回报数量；pruneMissingSources 剔除标准头中已不在快照内的来源 token（至少保留一个有效来源）。`,
   parameters: {
     type: 'object',
     properties: {
@@ -997,8 +1002,8 @@ export const KB_EDIT_DOC_SPEC: AgentToolSpec = {
       operationId: string('可选；省略时 server 按编辑载荷生成稳定幂等键'),
       expectedContentHash: string('编辑基准内容哈希（draft_read 返回的 contentHash；防止草稿已变时盲写）'),
       patches: {
-        type: 'array', minItems: 1, maxItems: 50,
-        description: '按顺序应用的补丁（后续补丁在前一补丁产生的文本上定位）',
+        type: 'array', maxItems: 50,
+        description: '可选：按顺序应用的补丁（后续补丁在前一补丁产生的文本上定位）。省略或空数组时不替换正文，仅应用声明增量（纯声明模式）',
         items: {
           type: 'object',
           properties: {
@@ -1075,11 +1080,12 @@ export const KB_EDIT_DOC_SPEC: AgentToolSpec = {
       },
       coverageUpdates: {
         type: 'array', minItems: 1, maxItems: 20,
-        description: '可选：以已有 itemId 更新覆盖项（itemId 必填，可用 draft_read(metadataOnly:true) 查询本篇 coverageItems 的 itemId），未列出的覆盖项与对象/证据声明由服务端继承。',
+        description: '可选：以已有 itemId 更新覆盖项（itemId 或 itemIds 恰好其一；可用 draft_read(metadataOnly:true) 查询本篇 coverageItems 的 itemId），未列出的覆盖项与对象/证据声明由服务端继承。itemIds 把同一 disposition/reason 批量展开到多条覆盖项。',
         items: {
           type: 'object',
           properties: {
-            itemId: string('现有覆盖项的稳定 itemId'),
+            itemId: string('现有覆盖项的稳定 itemId（与 itemIds 互斥）'),
+            itemIds: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'string', minLength: 1 }, description: '批量展开：为每个 itemId 生成一条与本项 disposition/targetKeys/reason 相同的更新（与 itemId 互斥）' },
             sourceId: string('可选；省略时服务端继承原来源，填写时必须与原项一致'),
             category: string('可选；省略时服务端继承原分类，填写时必须与原项一致'),
             importance: { type: 'string', enum: ['important', 'normal'] },
@@ -1087,10 +1093,24 @@ export const KB_EDIT_DOC_SPEC: AgentToolSpec = {
             targetKeys: { type: 'array', items: { type: 'string' }, description: 'mapped 对象引用（clientKey 或 objectId）' },
             reason: string('排除/未处理理由（排除项必填）'),
           },
-          required: ['itemId', 'disposition'],
+          required: ['disposition'],
           additionalProperties: false,
         },
       },
+      retireObjects: {
+        type: 'array', maxItems: 50,
+        description: '可选：清退本篇对象。仅允许证据来源全部不在当前构建快照内的对象，或支撑证据已被移除且 reason 说明依据；服务端移除对象及其断言、证据、入边（关系/呈现）并清理覆盖映射，回报清退数与清理计数。',
+        items: {
+          type: 'object',
+          properties: {
+            objectKey: string('本篇已有对象的 clientKey 或 objectId'),
+            reason: { type: 'string', minLength: 1, maxLength: 500, description: '清退依据（来源失效 / 支撑已移除的具体说明）' },
+          },
+          required: ['objectKey', 'reason'],
+          additionalProperties: false,
+        },
+      },
+      pruneMissingSources: { type: 'boolean', description: '可选：剔除标准头 sources 中已不在当前构建快照内的来源 token（须至少保留一个有效来源；retireObjects 命中失效来源时服务端自动同步剔除）' },
       titleUpdate: string('可选：更新文档标题'),
       summaryUpdate: string('可选：更新摘要；未提供时沿用现有摘要（缺失且无 docMeta 时必填）'),
       tagsUpdate: { type: 'array', items: { type: 'string' }, description: '可选：更新标签' },
@@ -1189,6 +1209,7 @@ export const BUILD_HANDOFF_SUBMIT_SPEC: AgentToolSpec = {
       // （取 description/text/message 等字段，兕底 JSON），不再整回合拒绝。
       openIssues: { type: 'array', maxItems: 200, items: { anyOf: [{ type: 'string' }, { type: 'object' }] }, description: '未解决问题（描述+位置）' },
       nextInfo: { anyOf: [{ type: 'array', maxItems: 200, items: { type: 'string' } }, { type: 'string' }], description: '下一步所需信息/建议；单条可直接填字符串' },
+      acknowledgeUnchangedIssues: { type: 'boolean', description: '可选：写作方 openIssues 为空、但本人分配的目标文档自问题登记以来内容与声明哈希均未变化（存在未触碰的阻断问题）时缺省拒绝（kb_blocking_issue_untouched）；确认知悉后才置 true 放行' },
     },
     required: ['summary'],
     additionalProperties: false,
@@ -1245,7 +1266,7 @@ export const BUILD_ISSUES_SUBMIT_SPEC: AgentToolSpec = {
 export const BUILD_ISSUES_LIST_SPEC: AgentToolSpec = {
   name: 'build_issues_list',
   label: '读取问题清单',
-  description: '读取 Leader 聚合的最新问题清单（修订子任务用）。只读；空参数返回全部，或仅用 targetPath 过滤。不接收 listId、issueListId 或 revision 参数。',
+  description: '读取 Leader 聚合的最新问题清单（修订子任务用）。只读；空参数返回全部，或仅用 targetPath 过滤。不接收 listId、issueListId 或 revision 参数；误传 path 也可（服务端规范化为 targetPath 并在 paramNotes 说明）。',
   parameters: {
     type: 'object',
     properties: {

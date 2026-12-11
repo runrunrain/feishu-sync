@@ -262,6 +262,106 @@ describe('reconcileResidualProcesses 判定矩阵', () => {
     expect(fixture.signals).toHaveLength(0);
   });
 
+  it.each([
+    { caseName: '登记进程已退出且无占用者，引用其 PID 的进程在退出记录余量后首个 tick 出生 → 排除假阳性', childAt: 1, pending: [] as number[], rootRow: false, state: 'confirmed' },
+    { caseName: '登记进程已退出且无占用者，引用其 PID 的进程在退出记录之后出生 → 排除假阳性', childAt: 10, pending: [], rootRow: false, state: 'confirmed' },
+    { caseName: '登记进程已退出且无占用者，引用其 PID 的进程与退出记录同毫秒出生（余量内不可证）→ 保留 unconfirmed', childAt: 0, pending: [5008], rootRow: false, state: 'unconfirmed' },
+    { caseName: '登记进程已退出且无占用者，引用其 PID 的进程在退出记录之前出生（真实遗留）→ 保留 unconfirmed', childAt: -1_000, pending: [5008], rootRow: false, state: 'unconfirmed' },
+    { caseName: '登记进程已退出且无占用者，引用其 PID 的进程与退出记录同毫秒出生（余量内不可证）→ 保留 unconfirmed', childAt: -1, pending: [5008], rootRow: false, state: 'unconfirmed' },
+    { caseName: 'PID 已复用，引用者在退出记录之后、新占用者之前出生（真实父进程是中间占用者）→ 排除', childAt: 10, pending: [], rootRow: true, state: 'confirmed' },
+    { caseName: 'PID 已复用，引用者恰在新占用者出生 tick 创建 → 属新占用者生命周期 → 排除', childAt: 50, pending: [], rootRow: true, state: 'confirmed' },
+    { caseName: 'PID 已复用，引用者在退出记录之前出生 → 可能是旧构建遗留 → 保留 unconfirmed', childAt: -1_000, pending: [5008], rootRow: true, state: 'unconfirmed' },
+  ])('Windows 退出记录收敛：$caseName', async ({ childAt, pending, rootRow, state }) => {
+    const fixture = makeFixture({ platform: 'win32' });
+    const anchorAt = 1_699_999_000_000; const startedAt = anchorAt + 5; const exitedAt = anchorAt + 10_000;
+    writeAnchor(fixture, 't-exit-record', { rootPid: 5006, at: anchorAt }); // 无出生令牌的旧 Windows 锚点
+    const taskDir = path.join(fixture.homeDir, 'amagi', 'v2-store', 't-exit-record');
+    fs.mkdirSync(taskDir, { recursive: true });
+    fs.writeFileSync(path.join(taskDir, 'current.json'), JSON.stringify({
+      version: 1, taskId: 't-exit-record', specId: 't-exit-record', execution: 'done', backend: 'json',
+      backendRunId: 'run_t-exit-record', processState: 'exited', startedAt, exitedAt,
+    }));
+    const rows = ['0 0 -', ...(rootRow ? [`5006 4 ${windowsTicks(exitedAt + 50)}`] : []), `5008 5006 ${windowsTicks(exitedAt + childAt)}`].join('\r\n') + '\r\n';
+    fixture.deps.execFileImpl = async () => ({ stdout: rows });
+    const outcome = await reconcileResidualProcesses(
+      { homeDir: fixture.homeDir, buildRoot: fixture.buildRoot, leaderPids: LEADER_PIDS() }, { reap: true }, fixture.deps,
+    );
+    expect(outcome.state).toBe(state);
+    expect(outcome.children.filter(item => item.verdict === 'unconfirmed').map(item => item.pid)).toEqual(pending);
+    // 登记 pid 本身：无占用者 → exited（对账口径）；有占用者且在退出后出生 → not-ours
+    expect(outcome.children.find(item => item.pid === 5006)).toMatchObject({ verdict: rootRow ? 'not-ours' : 'exited' });
+    expect(fixture.signals).toHaveLength(0);
+  });
+
+  it.each([
+    { caseName: '无退出记录（v2-store 无该任务）', record: null, pending: [5008] },
+    { caseName: '退出记录属于另一轮 backendRunId', record: { backendRunId: 'run_other' }, pending: [5008] },
+    { caseName: '退出记录未登记 processState=exited', record: { processState: 'alive', exitedAt: undefined }, pending: [5008] },
+    { caseName: '退出记录的 exitedAt 早于 startedAt（形状非法）', record: { exitedAt: 1 }, pending: [5008] },
+  ])('Windows 退出记录不可用/不匹配时不得据此排除：$caseName → 保留 unconfirmed', async ({ record, pending }) => {
+    const fixture = makeFixture({ platform: 'win32' });
+    const anchorAt = 1_699_999_000_000; const startedAt = anchorAt + 5; const exitedAt = anchorAt + 10_000;
+    writeAnchor(fixture, 't-rec', { rootPid: 5006, at: anchorAt });
+    if (record) {
+      const taskDir = path.join(fixture.homeDir, 'amagi', 'v2-store', 't-rec');
+      fs.mkdirSync(taskDir, { recursive: true });
+      const current: Record<string, unknown> = { version: 1, taskId: 't-rec', specId: 't-rec', execution: 'done', backend: 'json',
+        backendRunId: 'run_t-rec', processState: 'exited', startedAt, exitedAt, ...record };
+      if (record.exitedAt === undefined) delete current.exitedAt;
+      fs.writeFileSync(path.join(taskDir, 'current.json'), JSON.stringify(current));
+    }
+    fixture.deps.execFileImpl = async () => ({ stdout: `0 0 -\r\n5008 5006 ${windowsTicks(exitedAt + 10)}\r\n` });
+    const outcome = await reconcileResidualProcesses(
+      { homeDir: fixture.homeDir, buildRoot: fixture.buildRoot, leaderPids: LEADER_PIDS() }, { reap: true }, fixture.deps,
+    );
+    expect(outcome.state).toBe('unconfirmed');
+    expect(outcome.children.filter(item => item.verdict === 'unconfirmed').map(item => item.pid)).toEqual(pending);
+    expect(fixture.signals).toHaveLength(0);
+  });
+
+  it('Windows 同 pid 多声称（不同任务）：仅当每份声称都能以各自退出记录排除时才排除引用者；任一任务无记录 → 保留 unconfirmed', async () => {
+    const fixture = makeFixture({ platform: 'win32' });
+    const anchorAt = 1_699_999_000_000; const startedAt = anchorAt + 5; const exitedAt = anchorAt + 10_000;
+    // 两个任务（t_x / t_y）的锚点声称同一 rootPid=5006（pid 不在进程表）
+    writeAnchor(fixture, 't_x', { rootPid: 5006, at: anchorAt });
+    writeAnchor(fixture, 't_y', { rootPid: 5006, at: anchorAt + 1 });
+    const writeRecord = (taskId: string) => {
+      const taskDir = path.join(fixture.homeDir, 'amagi', 'v2-store', taskId);
+      fs.mkdirSync(taskDir, { recursive: true });
+      fs.writeFileSync(path.join(taskDir, 'current.json'), JSON.stringify({
+        version: 1, taskId, specId: taskId, execution: 'done', backend: 'json',
+        backendRunId: `run_${taskId}`, processState: 'exited', startedAt, exitedAt,
+      }));
+    };
+    const input = { homeDir: fixture.homeDir, buildRoot: fixture.buildRoot, leaderPids: LEADER_PIDS() };
+    fixture.deps.execFileImpl = async () => ({ stdout: `0 0 -\r\n5008 5006 ${windowsTicks(exitedAt + 10)}\r\n` });
+    // 仅 t_x 有退出记录：t_y 无记录不能排除 → 5008 保留 unconfirmed；两声称本身均 exited（pid 不在表）
+    writeRecord('t_x');
+    const partial = await reconcileResidualProcesses(input, { reap: true }, fixture.deps);
+    expect(partial.state).toBe('unconfirmed');
+    expect(partial.children.filter(item => item.pid === 5006).map(item => item.verdict)).toEqual(['exited', 'exited']);
+    expect(partial.children.filter(item => item.pid === 5008)).toHaveLength(1);
+    // 两份声称都有退出记录且引用者在记录之后出生 → 排除 → confirmed
+    writeRecord('t_y');
+    const complete = await reconcileResidualProcesses(input, { reap: true }, fixture.deps);
+    expect(complete.state).toBe('confirmed');
+    expect(complete.children.some(item => item.pid === 5008)).toBe(false);
+    expect(fixture.signals).toHaveLength(0);
+  });
+
+  it('readBirthIdentities 在 win32 返回 CIM ticks 令牌（win32:<ticks>，与锚点/账本格式同源）；双采样不一致或快照不可得 → 不采信', async () => {
+    const ticks = windowsTicks(1_700_000_000_000);
+    const stable = { platform: 'win32' as const, execFileImpl: async () => ({ stdout: `0 0 -\r\n7100 4 ${ticks}\r\n` }) };
+    const tokens = await readBirthIdentities([7100, 9999, 0], stable);
+    expect([...tokens]).toEqual([[7100, `win32:${ticks}`]]);
+    expect(/^win32:[1-9]\d{0,18}$/.test(tokens.get(7100)!)).toBe(true); // process-residual 的 Windows 令牌校验格式
+    let call = 0;
+    const drifting = { platform: 'win32' as const, execFileImpl: async () => ({ stdout: `7100 4 ${windowsTicks(1_700_000_000_000 + 1000 * call++)}\r\n` }) };
+    expect((await readBirthIdentities([7100], drifting)).size).toBe(0);
+    const unavailable = { platform: 'win32' as const, execFileImpl: async () => { throw new Error('CIM unavailable'); } };
+    expect((await readBirthIdentities([7100], unavailable)).size).toBe(0);
+  });
+
   it.skipIf(process.platform !== 'win32')('Windows CIM 原生快照包含当前进程', async () => {
     expect(await snapshotProcessTable()).toEqual(expect.arrayContaining([
       expect.objectContaining({ pid: process.pid, ppid: process.ppid, windowsCreationTicks: expect.any(BigInt) }),

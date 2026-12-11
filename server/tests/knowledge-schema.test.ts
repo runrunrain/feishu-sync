@@ -765,12 +765,12 @@ describe('StandardKbConfig 新字段默认值与解析（B 案 §3/§5/§6/§7/�
     expect(config.buildRoles?.reviewer.modelPresetId).toBe('');
     expect(config.buildRoles?.plannerEnabled).toBe(false);
     expect(config.reviewPolicy).toEqual({ maxAutoRevisions: 2, maxInterfaceRetries: 2 });
-    expect(config.buildConcurrency).toBe(2);
+    expect(config.buildConcurrency).toBe(4); // W2 P2.1：默认 2→4
     expect(config).not.toHaveProperty('publishMode');
   });
 
-  it('resolveBuildConcurrency：默认 2，越界钳制到 1–6', () => {
-    expect(resolveBuildConcurrency({})).toBe(2);
+  it('resolveBuildConcurrency：默认 4，越界钳制到 1–6', () => {
+    expect(resolveBuildConcurrency({})).toBe(4);
     expect(resolveBuildConcurrency({ buildConcurrency: 5 })).toBe(5);
     expect(resolveBuildConcurrency({ buildConcurrency: 99 })).toBe(6);
     expect(resolveBuildConcurrency({ buildConcurrency: 0 })).toBe(1);

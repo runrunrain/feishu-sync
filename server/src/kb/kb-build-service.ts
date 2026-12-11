@@ -28,7 +28,7 @@ import { buildPiProcessEnv, PiRpcProcess, type RunOutcome } from '../agent/pi-rp
 import { PiRuntimeResolver, resolveAppLlmModel } from '../agent/runtime-resolver.js';
 import { buildAppLlmRunConfig, buildFrozenRoleRunConfig } from '../agent/provider-descriptor.js';
 import { createClaudeProcess } from '../agent/claude-process-factory.js';
-import { RawSourceSnapshot, collectSourceCandidates, computeSourceHash } from './raw-source-snapshot.js';
+import { RawSourceSnapshot, collectSourceCandidates, computeSourceHash, snapshotWithFrozenBaseline } from './raw-source-snapshot.js';
 import { isPermissionDeniedSourcePlaceholder, isUnresolvedSyncedReferencePlaceholder } from './source-availability.js';
 import { MAX_STANDARD_DOC_BYTES } from './standard-doc-limits.js';
 import { isReleaseInUse } from './publication-service.js';
@@ -41,7 +41,7 @@ import { finalDraftEvidenceScopePaths, selectProgressiveKnowledgeDraft } from '.
 import { getKbQueryService } from './search/kb-query-service.js';
 import { KbVersionStore, captureSourceContents, sourceChangePreview, sourceContentResourceSpans, type SourceContents } from './kb-version-store.js';
 import { addSourceComparisonHashes, captureMissingSourceComparisonHashes, sourceContentsChanged, withSourceComparisonBaseline } from './source-comparison.js';
-import { loadProgressiveBaselineImages, progressiveSourceSnapshot, rebindBaselineImageEvidence, seedProgressiveCarriedReceipts } from './progressive-source-snapshot.js';
+import { frozenSourcesFromRelease, loadProgressiveBaselineImages, progressiveSourceSnapshot, rebindBaselineImageEvidence, seedProgressiveCarriedReceipts } from './progressive-source-snapshot.js';
 import { hasEditorialHistory, hasSourceMetadata } from './body-policy.js';
 import { planUnits, packBatches, type BuildUnit } from './build-units.js';
 import {
@@ -82,7 +82,7 @@ import {
   type ResolvedRoleModel,
   type ReviewReport,
 } from './orchestration-contracts.js';
-import { collectAuthorityValidatedReports, missingScopedPassReviewPaths, receiptHasSubjectBinding, resolveCurrentReviewDependencies, standardReviewSubjectResolver } from './review-authority.js';
+import { collectAuthorityValidatedReports, explainUnclosedBlockingIssues, missingScopedPassReviewPaths, receiptHasSubjectBinding, resolveCurrentReviewDependencies, standardReviewSubjectResolver } from './review-authority.js';
 import { contentResourceHash, verifyEvidence } from './evidence-locator.js';
 import type { EvidenceReadReceipt, EvidenceResource } from './evidence-locator.js';
 // D3（A案 §5.2/§5.4）：工作簿/图片证据资源装配与 evidence/ 落盘规划
@@ -106,6 +106,7 @@ import {
   type KnowledgeCompileResult,
 } from './knowledge-compiler.js';
 import { runKnowledgeGates } from './knowledge-validator.js';
+import { validateKnowledgeGraph } from './knowledge-schema.js';
 import type { ObjectMigration, KnowledgeObject, KnowledgeRelation, ValidationIssue } from './knowledge-schema.js';
 import type { KnowledgeManifest } from './knowledge-schema.js';
 import { KnowledgeGovernanceService, effectiveHumanReviewOf, type GovernanceSnapshotForBuild } from './knowledge-governance-service.js';
@@ -172,6 +173,8 @@ export interface KbBuildDeps {
   buildRuntime?: BuildRuntimeHost;
   /** 重构 v2：空闲宽限毫秒（测试接缝；缺省 DEFAULT_LEADER_IDLE_GRACE_MS） */
   leaderIdleGraceMs?: number;
+  /** P0.2a：阶段发布防抖攒批窗口（毫秒；缺省 150，传 0 即时触发，供测试）。 */
+  progressiveDebounceMs?: number;
 }
 
 interface WorkerRuntime {
@@ -206,6 +209,9 @@ interface BuildMetricsCollector {
 
 interface InMemoryBuild {
   id: string;
+  sourceRestartFrom?: string;
+  sourceRestartReason?: string;
+  stageSourceWarnings?: Map<string, string>;
   progressiveWarningKeys?: Set<string>;
   progressiveHumanReviewCount?: number;
   gatePolicy: import('./gate-policy.js').GatePolicy;
@@ -265,6 +271,30 @@ interface LeaderPipelineContext {
 
 /** pi 合法思考档位（与 agent/build-runtime contracts ThinkingLevel 同集）。 */
 const PI_THINKING_LEVEL_SET: ReadonlySet<string> = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+/** P0.2a：阶段发布防抖窗口缺省值（毫秒）。多篇文档在窗口内相继过审时合并为
+ * 一次复制/校验/发布；0 表示即时触发（测试接缝）。 */
+const PROGRESSIVE_PUBLISH_DEBOUNCE_MS = 150;
+/** P0.2a：阶段发布热点循环（全库文档复制 / 全源内容读取）每隔多少文件让出
+ * 一次事件循环（setImmediate），避免同步 IO 长时间阻塞 Hono（并发 MCP 60s 超时）。 */
+const PROGRESSIVE_YIELD_INTERVAL = 15;
+
+/** P1.1b：可随「完全未触及的纯沿用存量文档」隔离为警告的声明级规则族。
+ * 证据完整性（kb_evidence_unresolved / evidence_budget_hard）、审查凭据、
+ * 治理决定、sidecar 哈希等非声明级问题不在此列，维持既有阻断。 */
+const CARRIED_DECLARATION_DEBT_RULES: ReadonlySet<string> = new Set([
+  'coverage_target_missing', 'kb_coverage_invalid', 'kb_restatement_stale',
+  'kb_relation_invalid', 'kb_migration_invalid', 'kb_canonical_missing',
+  'kb_include_invalid', 'kb_presentation_invalid', 'kb_scope_unresolved', 'kb_object_duplicate',
+]);
+
+/** P1.1b：声明问题身份键（与 gate-attribution 同一口径：kb_restatement_stale 按
+ * objectId+edgeId 绑定身份，其余按 code/rule/field/objectId/edgeId/message）。 */
+function carriedDebtIssueKey(issue: ValidationIssue): string {
+  return issue.code === 'kb_restatement_stale' && issue.objectId && issue.edgeId
+    ? JSON.stringify([issue.code, issue.objectId, issue.edgeId])
+    : JSON.stringify([issue.code, issue.rule, issue.field, issue.objectId, issue.edgeId, issue.message]);
+}
 
 function isPiThinkingLevel(value: string | undefined): value is ThinkingLevel {
   return typeof value === 'string' && PI_THINKING_LEVEL_SET.has(value);
@@ -387,6 +417,9 @@ export class KbBuildService extends EventEmitter {
   private readonly progressiveJobs = new Map<string, Promise<void>>();
   private readonly progressiveDirty = new Set<string>();
   private readonly finalizingBuilds = new Set<string>();
+  /** P0.2a：阶段发布防抖定时器（按构建；finalize/取消/关闭前清空，不悬挂）。 */
+  private readonly progressiveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly progressiveDebounceMs: number;
   /** Bounded recovery of transient Leader/runtime failures; attempts live on disk
    * so a desktop restart cannot create an unbounded retry loop. */
   private readonly autoResumeTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -407,6 +440,7 @@ export class KbBuildService extends EventEmitter {
   constructor(deps: KbBuildDeps) {
     super();
     this.deps = deps;
+    this.progressiveDebounceMs = Math.max(0, Math.floor(deps.progressiveDebounceMs ?? PROGRESSIVE_PUBLISH_DEBOUNCE_MS));
   }
 
   private newEntry(id: string, backend: 'pi' | 'claude-code', mode: 'full' | 'incremental', rebuildSelected = false, refreshImages = false, orchestrationMode: KbBuildOrchestrationMode = 'pi-amagi'): InMemoryBuild {
@@ -743,12 +777,13 @@ export class KbBuildService extends EventEmitter {
       updateKbBuild(id: string, patch: Record<string, unknown>): void;
     },
     input: { mode?: string; confirm?: string; refreshImages?: boolean; rebuildSelected?: boolean },
+    sourceRestartFrom?: string,
   ): Promise<KbBuildDto> {
     // R2-LC-01：新写者准入——shutdown 封印后首部即拒；跨 await 后在
     // 入列/落盘前重核同一租约（finally 释放，在途时由 shutdown 有界等待收编）。
     const admission = this.acquireAdmission('新建构建');
     try {
-      return await this.createBuildAdmitted(localMapStore, input, admission);
+      return await this.createBuildAdmitted(localMapStore, input, admission, sourceRestartFrom);
     } finally {
       admission.release();
     }
@@ -758,6 +793,7 @@ export class KbBuildService extends EventEmitter {
     localMapStore: Parameters<KbBuildService['createBuild']>[0],
     input: { mode?: string; confirm?: string; refreshImages?: boolean; rebuildSelected?: boolean },
     admission: { validate: () => void },
+    sourceRestartFrom?: string,
   ): Promise<KbBuildDto> {
     const config = this.deps.configProvider();
     if (!config) throw new ToolError('invalid_request', '配置不可用');
@@ -843,6 +879,10 @@ export class KbBuildService extends EventEmitter {
     });
     this.active.set(buildId, this.newEntry(buildId, config.agent.runtime.backend === 'claude-code' ? 'claude-code' : 'pi', input.mode, input.rebuildSelected === true, input.refreshImages === true, orchestrationMode));
     this.active.get(buildId)!.gatePolicy = { strict: config.standardKb.strictGates === true, version: 1 };
+    if (sourceRestartFrom) {
+      this.active.get(buildId)!.sourceRestartFrom = sourceRestartFrom;
+      this.emitLog(buildId, 'info', `来源变更自动重建：从 ${sourceRestartFrom} 接续，以当前正式版本和新源快照为准`);
+    }
 
     // 异步执行（登记 Promise 供 shutdown 等待收口）
     this.launchPipeline(buildId, this.runPipeline(localMapStore as never, buildId, input.mode), (error) => {
@@ -987,6 +1027,8 @@ export class KbBuildService extends EventEmitter {
     const entry = this.active.get(buildId);
     if (entry) {
       entry.cancelRequested = true;
+      // P0.2a：取消后不再触发新的阶段发布评估（在途 job 自行按取消标记退出）。
+      this.clearProgressiveDebounce(buildId);
       // 重构 v2：Leader 监督模式先撤代次凭据再宽限终止（幂等；设计 §9）。
       if (entry.leaderRun) void this.deps.buildRuntime?.activeSession(buildId)?.requestCancel();
       // S4：取消句柄集——排队中的 acquire 出队拒绝 + 全部 worker 进程 abort
@@ -1076,6 +1118,41 @@ export class KbBuildService extends EventEmitter {
       && /(?:model_timeout|model_request_failed|pi_process_exited|pi_transport_failed)/.test(message);
   }
 
+  /** A confirmed source change invalidates the frozen reviews. A fresh build
+   * can reuse CURRENT, while the old checkpoint still documents its own run. */
+  private requestSourceRestart(entry: InMemoryBuild, message: string): void {
+    if (entry.sourceRestartReason || entry.sourceRestartFrom || entry.resume || !entry.cancelController
+      || this.admissionSealed || entry.cancelRequested || entry.timedOut
+      || entry.orchestrationMode !== 'pi-amagi' || entry.requestedMode !== 'incremental'
+      || entry.rebuildSelected || entry.refreshImages || !entry.baseReleaseId
+      || entry.leaderRun?.spec.publicationPolicy !== 'auto') return;
+    entry.sourceRestartReason = message;
+    this.emitLog(entry.id, 'warn', `已确认原始源字节变化：${message}。正在结束旧快照构建，退出确认后将自动重新扫描并增量构建一次`);
+    entry.cancelController.abort();
+  }
+
+  private async restartAfterSourceChange(
+    localMapStore: Parameters<KbBuildService['createBuild']>[0], entry: InMemoryBuild,
+    outputRoot: string, knowledgeBaseRoot: string,
+  ): Promise<void> {
+    this.clearProgressiveDebounce(entry.id);
+    await this.progressiveJobs.get(entry.id);
+    if (entry.cancelRequested || this.admissionSealed) return;
+    const config = this.deps.configProvider();
+    if (entry.leaderRun?.termination?.state !== 'confirmed'
+      || config?.knowledgeBaseRoot !== knowledgeBaseRoot || config.standardKb.outputRoot !== outputRoot
+      || new StandardKbStore(outputRoot).readCurrent()?.releaseId !== entry.baseReleaseId) {
+      this.emitLog(entry.id, 'warn', '未自动重建：需确认旧运行已退出，且源目录、输出目录和当前正式版本仍与构建一致');
+      return;
+    }
+    try {
+      const restarted = await this.createBuild(localMapStore, { mode: 'incremental', confirm: 'BUILD' }, entry.id);
+      this.emitLog(entry.id, 'info', `已自动开始新快照增量构建：${restarted.id}`);
+    } catch (error) {
+      this.emitLog(entry.id, 'warn', `新快照增量构建未启动：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private scheduleAutoResume(
     localMapStore: Parameters<KbBuildService['resumeBuild']>[0],
     buildId: string,
@@ -1137,6 +1214,10 @@ export class KbBuildService extends EventEmitter {
     this.admissionSealed = true;
     for (const timer of this.autoResumeTimers.values()) clearTimeout(timer);
     this.autoResumeTimers.clear();
+    // P0.2a：阶段发布防抖定时器一并清空（不遗留悬挂 timer）。
+    for (const timer of this.progressiveTimers.values()) clearTimeout(timer);
+    this.progressiveTimers.clear();
+    this.progressiveDirty.clear();
     // 同实例并发关闭共享同一收口过程，避免重复cancel/扫描。先存Promise
     // 再进入关闭内核，也覆盖同步取消回调中的重入；准入封印仍立即生效。
     this.shutdownTask ??= Promise.resolve().then(() => this.shutdownSealed(localMapStore, options));
@@ -1721,11 +1802,30 @@ export class KbBuildService extends EventEmitter {
 
   /** A passed unit becomes a real immutable release while the other units keep
    * running. Publication is serialized and remains subject to the normal
-   * compiler, evidence, governance and CURRENT-pointer gates. */
+   * compiler, evidence, governance and CURRENT-pointer gates.
+   *
+   * P0.2a：触发先进入轻量防抖窗口（progressiveDebounceMs），窗口内相继过审
+   * 的多篇文档由同一次评估合并为一次阶段发布；运行中的 job 结束后按 dirty
+   * 重新评估，挂起的定时器在 finalize/取消/关闭前清空。 */
   private scheduleProgressivePublish(buildId: string): void {
     if (this.finalizingBuilds.has(buildId)) return;
     this.progressiveDirty.add(buildId);
-    if (this.progressiveJobs.has(buildId)) return;
+    if (this.progressiveJobs.has(buildId) || this.progressiveTimers.has(buildId)) return;
+    if (this.progressiveDebounceMs <= 0) {
+      this.startProgressiveJob(buildId);
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.progressiveTimers.delete(buildId);
+      this.startProgressiveJob(buildId);
+    }, this.progressiveDebounceMs);
+    // 不阻止进程自然退出；shutdown/cancel/finalize 路径显式清空。
+    timer.unref?.();
+    this.progressiveTimers.set(buildId, timer);
+  }
+
+  private startProgressiveJob(buildId: string): void {
+    if (this.progressiveJobs.has(buildId) || this.finalizingBuilds.has(buildId)) return;
     const job = (async () => {
       while (this.progressiveDirty.delete(buildId) && !this.finalizingBuilds.has(buildId)) {
         try { await this.publishProgressiveIfReady(buildId); }
@@ -1738,19 +1838,31 @@ export class KbBuildService extends EventEmitter {
     void job.finally(() => { if (this.progressiveJobs.get(buildId) === job) this.progressiveJobs.delete(buildId); });
   }
 
-  private async publishProgressiveIfReady(buildId: string, onlyPath?: string): Promise<void> {
+  /** 取消挂起的防抖定时器并清空 dirty 标记（最终发布/取消/关闭前排队用）。 */
+  private clearProgressiveDebounce(buildId: string): void {
+    const timer = this.progressiveTimers.get(buildId);
+    if (timer) {
+      clearTimeout(timer);
+      this.progressiveTimers.delete(buildId);
+    }
+    this.progressiveDirty.delete(buildId);
+  }
+
+  /** 评估并执行一次阶段发布；返回是否至少完成一次正式发布（CURRENT 已推进）。
+   * onlyPath：仅评估该路径（逐篇隔离回退用）；缺省评估全部就绪文档。 */
+  private async publishProgressiveIfReady(buildId: string, onlyPath?: string): Promise<boolean> {
     const entry = this.active.get(buildId);
     const state = entry?.buildState;
     const ctx = entry?.leaderPipelineContext;
-    if (!entry || !state?.snapshot || !state.v2?.actorStore || !ctx || entry.cancelRequested || entry.timedOut) return;
-    if (entry.leaderRun?.publishLock || entry.leaderRun?.spec.publicationPolicy !== 'auto') return;
+    if (!entry || !state?.snapshot || !state.v2?.actorStore || !ctx || entry.cancelRequested || entry.timedOut || entry.sourceRestartReason) return false;
+    if (entry.leaderRun?.publishLock || entry.leaderRun?.spec.publicationPolicy !== 'auto') return false;
     const config = this.configForBuild(buildId);
     const outputRoot = config.standardKb.outputRoot;
     const store = new StandardKbStore(outputRoot);
     const baseReleaseId = store.readCurrent()?.releaseId ?? null;
-    if (baseReleaseId !== entry.baseReleaseId) return;
+    if (baseReleaseId !== entry.baseReleaseId) return false;
     const baseManifest = baseReleaseId ? store.readManifest(baseReleaseId) : null;
-    if (baseReleaseId && !baseManifest) return;
+    if (baseReleaseId && !baseManifest) return false;
     const baselineRelease = baseReleaseId ? resolveRelease(outputRoot, baseReleaseId) : null;
     const baselineKnowledge = baselineRelease && baseManifest?.schemaVersion === KB_MANIFEST_SCHEMA_V2
       ? loadReleaseKnowledge(baselineRelease).knowledge : null;
@@ -1761,7 +1873,7 @@ export class KbBuildService extends EventEmitter {
     // An accepted writer receipt can precede object declarations. This is a
     // normal in-progress state, so leave publication pending until the draft
     // exists instead of emitting a warning on every child/tool event.
-    if (!fs.existsSync(draftFile)) return;
+    if (!fs.existsSync(draftFile)) return false;
     const liveDraft = JSON.parse(fs.readFileSync(draftFile, 'utf8')) as KnowledgeDraftFile;
     const authority = collectAuthorityValidatedReports({
       stagingRoot: liveRoot,
@@ -1820,19 +1932,17 @@ export class KbBuildService extends EventEmitter {
       state.progressiveBlocked!.delete(docPath);
       return true;
     });
-    if (newPaths.length === 0) return;
-    // A blocked source or declaration in one document must not hold other
-    // reviewed documents behind a multi-document stage's early-return gates.
-    // Each commit advances CURRENT before the next document is evaluated.
-    if (!onlyPath && newPaths.length > 1) {
-      for (const docPath of newPaths) {
-        try { await this.publishProgressiveIfReady(buildId, docPath); }
-        catch (error) {
-          this.emitLog(buildId, 'warn', `阶段发布暂缓（${docPath}）：${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
-      return;
-    }
+    if (newPaths.length === 0) return false;
+    // P0.2a：多篇同时就绪 → 优先整批合并为一次复制/校验/阶段发布（消除 N 次
+    // 全库复制校验的 O(N²) 阻塞）。整批前置跨篇检查不通过（abandon）或校验/
+    // 发布失败（catch 段）时才回退逐篇隔离：阻塞篇不拖住健康篇，每篇提交
+    // 各自推进 CURRENT 后再评估下一篇。
+    const merged = !onlyPath && newPaths.length > 1;
+    const abandon = (): Promise<boolean> => (merged ? this.publishProgressiveEach(buildId, newPaths) : Promise.resolve(false));
+    const generation = entry.leaderRun?.generation ?? 0;
+    // 热点循环每次让出事件循环后重核：让出期间可能发生取消/超时/源重启/
+    // 最终发布/代次变化 → 放弃本阶段（CURRENT 未切，临时目录由 finally 清理）。
+    const preempted = (): boolean => this.progressiveStagePreempted(buildId, entry, generation);
     const promoted = new Set([...(baseManifest?.buildId === buildId ? baseManifest.promotedPaths ?? [] : []), ...newPaths]);
     const allPaths = new Set([...(baseManifest?.docs.map((doc) => doc.path) ?? []), ...promoted]);
     // Legacy releases lack a knowledge sidecar to carry immutable declarations.
@@ -1841,14 +1951,14 @@ export class KbBuildService extends EventEmitter {
     if (baseManifest && !baselineKnowledge) {
       for (const doc of baseManifest.docs) {
         if (promoted.has(doc.path)) {
-          if (oldPromotionHashes[doc.path] && hashes.get(doc.path) !== oldPromotionHashes[doc.path] && !newPaths.includes(doc.path)) return;
-        } else if (hashes.get(doc.path) !== doc.contentHash) return;
+          if (oldPromotionHashes[doc.path] && hashes.get(doc.path) !== oldPromotionHashes[doc.path] && !newPaths.includes(doc.path)) return abandon();
+        } else if (hashes.get(doc.path) !== doc.contentHash) return abandon();
       }
     }
     const promotedSources = new Set<string>();
     for (const docPath of newPaths) {
       const header = parseStdHeader(fs.readFileSync(path.join(liveRoot, 'docs', docPath), 'utf8'));
-      if (!header) return;
+      if (!header) return abandon();
       header.sources.forEach((source) => promotedSources.add(source));
     }
     // A changed source shared with a carried document cannot advance alone.
@@ -1856,12 +1966,12 @@ export class KbBuildService extends EventEmitter {
     for (const old of baseManifest?.sourceSnapshot ?? []) {
       const now = state.snapshot.get(old.objToken);
       if (now && now.contentHash !== old.contentHash && promotedSources.has(old.objToken)
-        && baseManifest?.docs.some((doc) => doc.sources.includes(old.objToken) && !newPaths.includes(doc.path))) return;
+        && baseManifest?.docs.some((doc) => doc.sources.includes(old.objToken) && !newPaths.includes(doc.path))) return abandon();
     }
     const sourceEntries = new Map((baseManifest?.sourceSnapshot ?? []).map((source) => [source.objToken, source]));
     for (const sourceId of promotedSources) {
       const source = state.snapshot.get(sourceId);
-      if (!source) return;
+      if (!source) return abandon();
       sourceEntries.set(sourceId, source);
     }
     const versionStore = new KbVersionStore(outputRoot);
@@ -1872,7 +1982,7 @@ export class KbBuildService extends EventEmitter {
     });
     const filteredDraft = selectProgressiveKnowledgeDraft({ buildId, liveDraft, baselineKnowledge,
       baselineDocs: baseManifest?.docs ?? [], allPaths, newPaths: new Set(newPaths), coverage: [] });
-    if (!filteredDraft) return;
+    if (!filteredDraft) return abandon();
     const objectIds = new Set(filteredDraft.objects.map((object) => object.objectId));
     const promotedObjectIds = new Set(filteredDraft.objects.filter((object) => object.canonical && newPaths.includes(object.canonical.path))
       .map((object) => object.objectId));
@@ -1882,12 +1992,12 @@ export class KbBuildService extends EventEmitter {
       promotedSources, includedObjectIds: objectIds, promotedObjectIds, retainedSources,
     });
     filteredDraft.coverage = selectedCoverage;
-    if (selectedCoverage.some((item) => item.targetObjectIds.some((id) => !objectIds.has(id)))) return;
+    if (selectedCoverage.some((item) => item.targetObjectIds.some((id) => !objectIds.has(id)))) return abandon();
     const releaseId = `r_${new Date().toISOString().replace(/[-:]/g, '').replace('T', 'T').slice(0, 15)}_${crypto.randomBytes(3).toString('hex')}`;
     const tempRoot = fs.mkdtempSync(path.join(this.buildsRoot(outputRoot), `${buildId}-progressive-`));
-    const generation = entry.leaderRun?.generation ?? 0;
     const promotionHashes = { ...oldPromotionHashes, ...Object.fromEntries(newPaths.map((docPath) => [docPath, hashes.get(docPath)!])) };
     try {
+      let copied = 0;
       for (const docPath of allPaths) {
         validateStdDocPath(docPath);
         const source = newPaths.includes(docPath) || !baselineRelease
@@ -1896,6 +2006,12 @@ export class KbBuildService extends EventEmitter {
         const target = path.join(tempRoot, 'docs', docPath);
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.copyFileSync(source, target);
+        // P0.2a：全库复制是同步热点，定期让出事件循环（见 PROGRESSIVE_YIELD_INTERVAL）。
+        copied += 1;
+        if (copied % PROGRESSIVE_YIELD_INTERVAL === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (preempted()) throw new CancelledError();
+        }
       }
       for (const name of ['read-receipts.jsonl', 'organization-plan.json', 'governance-freeze.json', '.docid-map.json']) {
         const source = path.join(liveRoot, name);
@@ -1937,7 +2053,8 @@ export class KbBuildService extends EventEmitter {
       const issues = this.validateStaging(stageState, snapshot, stageMeta, outputRoot);
       if (issues.length > 0) throw Object.assign(new ToolError('kb_progressive_validation_failed', issues.slice(0, 3).map((item) => item.code).join(', '), 409),
         { details: { groups: issues.map(item => ({ code: item.code, count: 1, examples: [item.message] })) } });
-      const sourceContents = captureSourceContents(snapshot, config.knowledgeBaseRoot);
+      // P0.2a：全源内容读取同样是同步热点，分批让出事件循环（与 captureSourceContents 同一组合格式）。
+      const sourceContents = await this.captureSourceContentsProgressively(snapshot, config.knowledgeBaseRoot, preempted);
       const changePreview = sourceChangePreview(snapshot, sourceContents, baseManifest,
         versionStore.readSourceContents(baseReleaseId), new Set(this.deps.excludedSourcesProvider?.() ?? []));
       await this.publishRelease({ buildId, releaseId, mode: 'incremental', baseReleaseId,
@@ -1951,16 +2068,20 @@ export class KbBuildService extends EventEmitter {
         publicationStage: 'progressive', promotedPaths: [...promoted], promotionHashes,
         draftEvidenceScopePaths: newPaths,
         preCommitLease: () => {
-          if (this.active.get(buildId) !== entry || entry.cancelRequested || entry.timedOut
+          if (this.active.get(buildId) !== entry || entry.cancelRequested || entry.timedOut || entry.sourceRestartReason
             || this.finalizingBuilds.has(buildId) || (entry.leaderRun?.generation ?? 0) !== generation
             || (new StandardKbStore(outputRoot).readCurrent()?.releaseId ?? null) !== baseReleaseId) throw new CancelledError();
           for (const docPath of newPaths) {
             if (computeSourceHash(path.join(liveRoot, 'docs', docPath), []) !== hashes.get(docPath)) throw new CancelledError();
           }
+          verifySnapshotIntact(RawSourceSnapshot.fromEntries(
+            snapshot.entries.filter(source => promotedSources.has(source.objToken)),
+          ), config.knowledgeBaseRoot, this.deps.sheetCsvPaths);
         },
       });
       entry.baseReleaseId = releaseId;
       for (const docPath of newPaths) state.progressiveBlocked.delete(docPath);
+      for (const docPath of newPaths) entry.stageSourceWarnings?.delete(docPath);
       ctx.baseReleaseId = releaseId;
       if (entry.leaderRun) entry.leaderRun.material.baseReleaseId = releaseId;
       ctx.updateKbBuild({ releaseId, docsWritten: state.writtenPaths?.size ?? 0 });
@@ -1973,13 +2094,31 @@ export class KbBuildService extends EventEmitter {
       // The first eligible document can unblock another one whose carried
       // baseline changed. Re-evaluate against the new CURRENT in the same job.
       this.progressiveDirty.add(buildId);
+      return true;
     } catch (error) {
+      // P0.2a：让出事件循环后检测到取消/最终发布/代次变化 → 放弃本阶段，
+      // 不再逐篇重试（临时目录由 finally 清理，CURRENT 未切）。
+      if (error instanceof CancelledError) return false;
+      if (isVerifiedSourceChange(error)) {
+        this.requestSourceRestart(entry, error.message);
+        if (!entry.sourceRestartReason) {
+          const prior = entry.stageSourceWarnings ??= new Map();
+          for (const docPath of newPaths) {
+            if (prior.get(docPath) === error.message) continue;
+            this.emitLog(buildId, 'warn', `阶段发布暂缓（${docPath}）：${error.message}`);
+            prior.set(docPath, error.message);
+          }
+        }
+        return false;
+      }
       if (error instanceof ToolError && (error.code === 'kb_publish_blocked' || error.code === 'kb_progressive_validation_failed')) {
         const details = (error as ToolError & { details?: { groups?: Array<{ code: string; count: number; examples: string[] }> } }).details;
         const groups = (details?.groups ?? [{ code: error.code, count: 1, examples: [error.message] }])
           .map(group => ({ code: group.code, count: group.count, examples: group.examples.slice(0, 2) }));
         const deterministic = new Set(['kb_link_invalid', 'kb_coverage_invalid', 'kb_migration_invalid', 'kb_restatement_stale', 'body_contains_change_history', 'body_contains_source_metadata']);
-        if (groups.length > 0 && groups.every(group => deterministic.has(group.code))) {
+        // 合并批次的失败可能只来自其中一篇：不整批标记 progressiveBlocked
+        //（否则回退逐篇时健康篇会被同键过滤掉），由逐篇调用各自标记阻塞篇。
+        if (!merged && groups.length > 0 && groups.every(group => deterministic.has(group.code))) {
           for (const docPath of newPaths) state.progressiveBlocked.set(docPath, { key: blockKeys.get(docPath)!, groups, at: new Date().toISOString() });
           this.persistCheckpoint(buildId);
           this.emitBuild(buildId, 'build_progressive_blocked', { paths: newPaths, groups });
@@ -1987,21 +2126,54 @@ export class KbBuildService extends EventEmitter {
       }
       // One blocked document must not hold back unrelated reviewed documents.
       // Re-evaluate each path against the newest CURRENT after every success.
-      if (!onlyPath && newPaths.length > 1
-        && (new StandardKbStore(outputRoot).readCurrent()?.releaseId ?? null) === baseReleaseId) {
-        let published = false;
-        for (const docPath of newPaths) {
-          const before = new StandardKbStore(outputRoot).readCurrent()?.releaseId ?? null;
-          try { await this.publishProgressiveIfReady(buildId, docPath); }
-          catch (pathError) {
-            this.emitLog(buildId, 'warn', `阶段发布暂缓（${docPath}）：${pathError instanceof Error ? pathError.message : String(pathError)}`);
-          }
-          if ((new StandardKbStore(outputRoot).readCurrent()?.releaseId ?? null) !== before) published = true;
-        }
-        if (published) return;
+      if (merged && (new StandardKbStore(outputRoot).readCurrent()?.releaseId ?? null) === baseReleaseId) {
+        const published = await this.publishProgressiveEach(buildId, newPaths);
+        if (published) return true;
       }
       throw error;
     } finally { fs.rmSync(tempRoot, { recursive: true, force: true }); }
+  }
+
+  /** P0.2a：整批未能晋升时逐篇隔离——阻塞篇只记警告，健康篇照常阶段发布。 */
+  private async publishProgressiveEach(buildId: string, paths: string[]): Promise<boolean> {
+    let published = false;
+    for (const docPath of paths) {
+      try {
+        published = (await this.publishProgressiveIfReady(buildId, docPath)) || published;
+      } catch (error) {
+        this.emitLog(buildId, 'warn', `阶段发布暂缓（${docPath}）：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return published;
+  }
+
+  /** P0.2a：阶段发布让出事件循环后的抢占判定（与 preCommitLease 同一组不变量，
+   * 提前放弃可避免与最终发布/取消竞态）。 */
+  private progressiveStagePreempted(buildId: string, entry: InMemoryBuild, generation: number): boolean {
+    return this.active.get(buildId) !== entry || entry.cancelRequested || entry.timedOut || !!entry.sourceRestartReason
+      || !!entry.leaderRun?.publishLock || this.finalizingBuilds.has(buildId)
+      || (entry.leaderRun?.generation ?? 0) !== generation;
+  }
+
+  /** captureSourceContents 的分批让出版本：逐源 readVerified（与
+   * kb-version-store 同一「正文 + --- CSV n ---」组合格式，字节级一致），
+   * 每 PROGRESSIVE_YIELD_INTERVAL 个源让出一次事件循环并在恢复后重核抢占。 */
+  private async captureSourceContentsProgressively(
+    snapshot: RawSourceSnapshot, knowledgeBaseRoot: string, preempted: () => boolean,
+  ): Promise<SourceContents> {
+    const contents: SourceContents = {};
+    let read = 0;
+    for (const entry of snapshot.entries) {
+      const verified = snapshot.readVerified(knowledgeBaseRoot, entry.objToken);
+      contents[entry.objToken] = verified.content
+        + verified.attachments.map((attachment, index) => `\n\n--- CSV ${index + 1} ---\n${attachment.content}`).join('');
+      read += 1;
+      if (read % PROGRESSIVE_YIELD_INTERVAL === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (preempted()) throw new CancelledError();
+      }
+    }
+    return contents;
   }
 
   /** The final publication owns the pointer after any in-flight stage settles. */
@@ -2010,6 +2182,8 @@ export class KbBuildService extends EventEmitter {
     skipped?: Array<{ objToken: string; reason: string }>;
   }): Promise<{ accepted: boolean; result: Record<string, unknown> }> {
     this.finalizingBuilds.add(request.buildId);
+    // P0.2a：最终发布拥有指针——先排空挂起的防抖定时器，再等在途阶段发布收口。
+    this.clearProgressiveDebounce(request.buildId);
     try {
       await this.progressiveJobs.get(request.buildId);
       return await this.executeLeaderPublishRequestInner(request);
@@ -2096,8 +2270,25 @@ export class KbBuildService extends EventEmitter {
       if (entry.cancelRequested) {
         return { accepted: false, result: { reason: 'build_cancelled', message: '构建已请求取消，发布申请拒绝' } };
       }
+      if (buildState.poisoned?.code === 'source_changed_during_build') {
+        this.requestSourceRestart(entry, buildState.poisoned.message);
+      }
       this.throwIfPoisoned(buildState);
-      const issues = await this.validateStaging(buildState, buildState.snapshot, buildState.docMeta ?? new Map(), outputRoot);
+      // P0.1b：最终发布快照复核对齐阶段发布的不可变基准语义——与确认发布
+      // （releaseConfirmInner）共用 resolveFinalPublishSnapshot，进入待确认态的预检
+      // 与最终落盘门禁一致（F02/W5）。
+      // 快照完整性 + 源身份复核（主文档 + CSV 附件；模型最后一次 read 之后源被改，不得发布）
+      const currentPublishedTokens = new Set(this.deps.publishedTokensProvider?.() ?? []);
+      const currentDocuments = this.sourceDocuments(buildState.snapshot.entries.map((source) => source.objToken))
+        .filter((doc) => !currentPublishedTokens.has(doc.objToken));
+      const versionStore = new KbVersionStore(outputRoot);
+      const baseManifest = ctx.baseReleaseId ? new StandardKbStore(outputRoot).readManifest(ctx.baseReleaseId) : null;
+      const finalScope = this.resolveFinalPublishSnapshot({
+        buildId: request.buildId, buildState, workset: buildState.workset, baseReleaseId: ctx.baseReleaseId, baseManifest,
+        stagingRoot, outputRoot, knowledgeBaseRoot: config.knowledgeBaseRoot, currentDocuments,
+      });
+      const { publishSnapshot } = finalScope;
+      const issues = await this.validateStaging(buildState, publishSnapshot, buildState.docMeta ?? new Map(), outputRoot);
       if (issues.length > 0) {
         writeReport(outputRoot, request.buildId, [...issues, ...(buildState.validationWarnings ?? [])]);
         this.emitLog(request.buildId, 'error', `Leader 发布前校验失败（${issues.length} 个问题）：${issues.slice(0, 3).map((issue) => issue.code).join(', ')}`);
@@ -2107,17 +2298,14 @@ export class KbBuildService extends EventEmitter {
         return { accepted: false, result: { reason: 'kb_validation_failed', details: { issues },
           reasons: issues.map((issue) => issue.code), ...(readiness ? { readiness } : {}) } };
       }
-      // 快照完整性 + 源身份复核（主文档 + CSV 附件；模型最后一次 read 之后源被改，不得发布）
-      const currentPublishedTokens = new Set(this.deps.publishedTokensProvider?.() ?? []);
-      const currentDocuments = this.sourceDocuments(buildState.snapshot.entries.map((source) => source.objToken))
-        .filter((doc) => !currentPublishedTokens.has(doc.objToken));
       let newSources = 0;
       try {
-        newSources = verifyBuildSnapshotIntact(buildState.snapshot, config.knowledgeBaseRoot, this.deps.sheetCsvPaths,
-          currentDocuments, entry.rebuildSelected ? new Set(buildState.workset.keys()) : null);
+        newSources = verifyFinalBuildSnapshotIntact(buildState.snapshot, config.knowledgeBaseRoot, this.deps.sheetCsvPaths,
+          currentDocuments, finalScope.mustVerify);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        this.emitLog(request.buildId, 'error', `Leader 发布前快照完整性复核失败：${message.slice(0, 200)}`);
+        if (isVerifiedSourceChange(error)) this.requestSourceRestart(entry, message);
+        if (!entry.sourceRestartReason) this.emitLog(request.buildId, 'error', `Leader 发布前快照完整性复核失败：${message.slice(0, 200)}`);
         return { accepted: false, result: { reason: 'source_changed_during_build', message: message.slice(0, 500) } };
       }
       if (newSources > 0) {
@@ -2128,7 +2316,7 @@ export class KbBuildService extends EventEmitter {
         buildId: request.buildId,
         entry,
         buildState,
-        snapshot: buildState.snapshot,
+        snapshot: publishSnapshot,
         stagingRoot,
         programChecks: { passed: true, checkIds: ['validate_staging_docs', 'verify_snapshot_intact', 'poison_check'] },
         summary: request.summary ?? buildState.finishInfo.summary,
@@ -2158,9 +2346,31 @@ export class KbBuildService extends EventEmitter {
         expectedBaseReleaseId: ctx.baseReleaseId,
       });
       this.emitLog(request.buildId, 'info', `Leader 发布申请校验（canPublish）：${publishCheck.publishable ? '通过' : publishCheck.reasons.join(', ')}`);
+      const enrichPublishBlockDetails = (): string[] => {
+        if (!v2Store || !publishCheck.reasons.includes('blocking_issue_open')) return publishCheck.details;
+        const issueLists = v2Store.listIssueLists();
+        const latest = issueLists[issueLists.length - 1];
+        if (!latest) return publishCheck.details;
+        try {
+          const openExplanations = explainUnclosedBlockingIssues({
+            stagingRoot,
+            gatePolicy: latest.gatePolicy,
+            receipts: v2Store.listReviews(),
+            issues: latest.issues,
+          }).filter((item) => item.reason !== 'closed_by_pass_review');
+          if (openExplanations.length === 0) return publishCheck.details;
+          return [
+            ...publishCheck.details,
+            ...openExplanations.slice(0, 12).map((item) =>
+              `阻断未关闭[${item.issueKey}${item.targetPath ? ` @ ${item.targetPath}` : ''}] (${item.reason}): ${item.detail}`),
+          ];
+        } catch {
+          return publishCheck.details;
+        }
+      };
       if (publishMode === 'confirm') {
         if (!publishCheck.publishable && !(publishCheck.reasons.length === 1 && publishCheck.reasons[0] === 'confirm_binding_stale')) {
-          return { accepted: false, result: { reason: 'kb_publish_blocked', details: publishCheck.details, reasons: publishCheck.reasons } };
+          return { accepted: false, result: { reason: 'kb_publish_blocked', details: enrichPublishBlockDetails(), reasons: publishCheck.reasons } };
         }
         // 停在 awaiting_release：candidate.json 已落盘，交 release-confirm 端点。
         ctx.updateKbBuild({ status: 'awaiting_release' });
@@ -2177,7 +2387,7 @@ export class KbBuildService extends EventEmitter {
         return { accepted: true, result: { status: 'awaiting_release', releaseId: null, candidateHash: candidateFile.candidateHash, docs: candidateFile.candidate.documents.length } };
       }
       if (!publishCheck.publishable) {
-        return { accepted: false, result: { reason: 'kb_publish_blocked', details: publishCheck.details, reasons: publishCheck.reasons } };
+        return { accepted: false, result: { reason: 'kb_publish_blocked', details: enrichPublishBlockDetails(), reasons: publishCheck.reasons } };
       }
       // 发布前取消/代次重检（CURRENT 尚未切换，取消竞态在此拦下）
       if (entry.cancelRequested || (entry.leaderRun?.generation ?? request.generation) !== request.generation) {
@@ -2185,9 +2395,7 @@ export class KbBuildService extends EventEmitter {
       }
       const releaseId = `r_${new Date().toISOString().replace(/[-:]/g, '').replace('T', 'T').slice(0, 15)}_${crypto.randomBytes(3).toString('hex')}`;
       attemptedReleaseId = releaseId;
-      const baseManifest = ctx.baseReleaseId ? new StandardKbStore(outputRoot).readManifest(ctx.baseReleaseId) : null;
-      const versionStore = new KbVersionStore(outputRoot);
-      const sourceContents = captureSourceContents(buildState.snapshot, config.knowledgeBaseRoot);
+      const sourceContents = captureSourceContents(publishSnapshot, config.knowledgeBaseRoot);
       const changePreview = sourceChangePreview(buildState.snapshot, sourceContents, baseManifest,
         versionStore.readSourceContents(baseManifest?.releaseId ?? null),
         new Set([...(this.deps.excludedSourcesProvider?.() ?? []), ...(ctx.effectiveMode === 'full' ? this.deps.unselectedSourcesProvider?.() ?? [] : [])]));
@@ -2208,7 +2416,7 @@ export class KbBuildService extends EventEmitter {
         baseReleaseId: ctx.baseReleaseId,
         knowledgeBaseRoot: config.knowledgeBaseRoot,
         model: ctx.model,
-        snapshot: buildState.snapshot,
+        snapshot: publishSnapshot,
         stagingRoot,
         outputRoot,
         docMeta: buildState.docMeta ?? new Map(),
@@ -2271,6 +2479,7 @@ export class KbBuildService extends EventEmitter {
       const code = error instanceof ToolError || (error instanceof PathGuardError && error.code === 'source_changed_during_build')
         ? error.code : 'kb_build_failed';
       const message = error instanceof Error ? error.message : String(error);
+      if (isVerifiedSourceChange(error)) this.requestSourceRestart(entry, message);
       this.emitLog(request.buildId, 'error', `Leader 发布管线异常：${code}: ${message}`);
       const details = error instanceof ToolError ? (error as ToolError & { details?: unknown }).details : undefined;
       return { accepted: false, result: { reason: code, message: message.slice(0, 500),
@@ -2387,8 +2596,7 @@ export class KbBuildService extends EventEmitter {
   // ------------------------------------------------------------------
 
   private async runPipeline(
-    localMapStore: {
-      updateKbBuild(id: string, patch: Record<string, unknown>): void;
+    localMapStore: Parameters<KbBuildService['createBuild']>[0] & {
       getKbBuild(id: string): Record<string, unknown> | null;
     },
     buildId: string,
@@ -3061,6 +3269,8 @@ export class KbBuildService extends EventEmitter {
             return;
           } else if (entry.cancelRequested) {
             throw new CancelledError();
+          } else if (entry.sourceRestartReason) {
+            throw new VerifiedSourceChange(entry.sourceRestartReason);
           } else if (outcome.kind === 'leader-idle') {
             // 空闲中断：保留候选与问题清单（检查点），interrupted 可恢复。
             const publishedRelease = localMapStore.getKbBuild(buildId)?.release_id;
@@ -3376,7 +3586,9 @@ export class KbBuildService extends EventEmitter {
       if (row) this.emitBuild(buildId, 'build_status', this.toDto(row, entry));
       this.cleanupAfterPipeline(buildId);
     } catch (error) {
-      if (error instanceof CancelledError) {
+      if (entry.sourceRestartReason && !entry.cancelRequested) {
+        failBuild('source_changed_during_build', entry.sourceRestartReason);
+      } else if (error instanceof CancelledError) {
         localMapStore.updateKbBuild(buildId, {
           status: 'cancelled',
           finishedAt: new Date().toISOString(),
@@ -3443,8 +3655,10 @@ export class KbBuildService extends EventEmitter {
         this.emitLog(buildId, 'warn', `度量列写入失败（不影响构建终态）：${error instanceof Error ? error.message : String(error)}`);
       }
       this.running = false;
-      if (!entry.cancelRequested) {
-        this.scheduleAutoResume(localMapStore as Parameters<KbBuildService['resumeBuild']>[0], buildId);
+      if (entry.sourceRestartReason) {
+        await this.restartAfterSourceChange(localMapStore, entry, outputRoot, config.knowledgeBaseRoot);
+      } else if (!entry.cancelRequested) {
+        this.scheduleAutoResume(localMapStore, buildId);
       }
       void currentStatus;
     }
@@ -6650,9 +6864,22 @@ export class KbBuildService extends EventEmitter {
     const state = this.rebuildBuildStateFromCheckpoint(checkpoint, stagingRoot, config.knowledgeBaseRoot);
     const excludedNow = new Set([...(this.deps.excludedSourcesProvider?.() ?? []), ...(this.deps.publishedTokensProvider?.() ?? [])]);
     const currentDocuments = this.deps.documentsProvider().filter((doc) => !excludedNow.has(doc.objToken));
-    verifyBuildSnapshotIntact(state.snapshot, config.knowledgeBaseRoot, this.deps.sheetCsvPaths,
-      currentDocuments, checkpoint.rebuildSelected ? new Set(checkpoint.workset.map(([token]) => token)) : null);
-    const issues = this.validateStaging(state, state.snapshot, state.docMeta ?? new Map(), outputRoot);
+    // F02（W5）：工作集优先取内存 entry；等待超过 60s（cleanupAfterPipeline 已清理）
+    // 或跨进程重启时从检查点恢复——与 Leader 预检（进入待确认态）同一集合，P0.1b
+    // 纯沿用源漂移豁免与 P1.1b 沿用声明债务隔离的判定不分裂。旧检查点无该字段 →
+    // undefined → 不豁免（全库严格，fail-closed）。
+    const workset = this.resolveBuildWorkset(buildId, outputRoot, checkpoint);
+    if (workset) state.workset = workset;
+    const baseManifest = checkpoint.baseReleaseId ? store.readManifest(checkpoint.baseReleaseId) : null;
+    // P0.1b：与 Leader 预检同一最终快照复核范围（豁免源回退基准冻结内容）；
+    // rebuildSelected 构建沿用既有口径：只严格复核工作集源。
+    const finalScope = this.resolveFinalPublishSnapshot({
+      buildId, buildState: state, workset, baseReleaseId: checkpoint.baseReleaseId, baseManifest,
+      stagingRoot, outputRoot, knowledgeBaseRoot: config.knowledgeBaseRoot, currentDocuments,
+    });
+    verifyFinalBuildSnapshotIntact(state.snapshot, config.knowledgeBaseRoot, this.deps.sheetCsvPaths, currentDocuments,
+      checkpoint.rebuildSelected ? new Set(checkpoint.workset.map(([token]) => token)) : finalScope.mustVerify);
+    const issues = this.validateStaging(state, finalScope.publishSnapshot, state.docMeta ?? new Map(), outputRoot);
     if (issues.length > 0) {
       writeReport(outputRoot, buildId, [...issues, ...(state.validationWarnings ?? [])]);
       throw new ToolError('kb_publish_blocked', `确认前确定性校验未通过（${issues.length} 个问题，详见 report）`, 409);
@@ -6728,9 +6955,8 @@ export class KbBuildService extends EventEmitter {
         throw new ToolError('build_cancelled', `确认发布提交点状态核验失败（当前 ${statusNow || 'missing'}），发布中止（CURRENT 未切换）`, 409);
       }
     };
-    const baseManifest = checkpoint.baseReleaseId ? store.readManifest(checkpoint.baseReleaseId) : null;
     const versionStore = new KbVersionStore(outputRoot);
-    const sourceContents = captureSourceContents(state.snapshot, config.knowledgeBaseRoot);
+    const sourceContents = captureSourceContents(finalScope.publishSnapshot, config.knowledgeBaseRoot);
     const changePreview = sourceChangePreview(state.snapshot, sourceContents, baseManifest,
       versionStore.readSourceContents(baseManifest?.releaseId ?? null),
       new Set([...(this.deps.excludedSourcesProvider?.() ?? []), ...(checkpoint.requestedMode === 'full' ? this.deps.unselectedSourcesProvider?.() ?? [] : [])]));
@@ -6741,6 +6967,7 @@ export class KbBuildService extends EventEmitter {
     try {
       manifest = await this.publishRelease({
         buildId,
+        workset,
         writtenPaths: state.writtenPaths,
         buildSourceCount: checkpoint.workset.length,
         reportWarnings: [...(state.validationWarnings ?? [])],
@@ -6750,7 +6977,7 @@ export class KbBuildService extends EventEmitter {
         baseReleaseId: checkpoint.baseReleaseId,
         knowledgeBaseRoot: config.knowledgeBaseRoot,
         model: row.model ? String(row.model) : null,
-        snapshot: state.snapshot,
+        snapshot: finalScope.publishSnapshot,
         stagingRoot,
         outputRoot,
         docMeta: state.docMeta ?? new Map(),
@@ -6768,6 +6995,7 @@ export class KbBuildService extends EventEmitter {
       this.freezeOrRefreshGovernanceSnapshot(buildId, outputRoot, stagingRoot, true);
       manifest = await this.publishRelease({
         buildId,
+        workset,
         writtenPaths: state.writtenPaths,
         buildSourceCount: checkpoint.workset.length,
         reportWarnings: [...(state.validationWarnings ?? [])],
@@ -6777,7 +7005,7 @@ export class KbBuildService extends EventEmitter {
         baseReleaseId: checkpoint.baseReleaseId,
         knowledgeBaseRoot: config.knowledgeBaseRoot,
         model: row.model ? String(row.model) : null,
-        snapshot: state.snapshot,
+        snapshot: finalScope.publishSnapshot,
         stagingRoot,
         outputRoot,
         docMeta: state.docMeta ?? new Map(),
@@ -6832,6 +7060,74 @@ export class KbBuildService extends EventEmitter {
       imageDescriptions: new Map((checkpoint.imageDescriptions ?? []).map(([token, values]) => [token, new Map(values)])),
       whiteboardTexts: collectWhiteboardTextsForEntries(knowledgeBaseRoot, snapshot.entries),
     };
+  }
+
+  /**
+   * F02（W5）：构建冻结的工作集。优先取内存 entry；内存已清理（awaiting_release /
+   * awaiting_confirmation 等待超过 60s 的 cleanupAfterPipeline，或跨进程重启）时从
+   * 持久化检查点恢复——检查点自 persistCheckpoint 起始终携带 workset，Leader 预检
+   * （进入待确认态）与最终 releaseConfirm 落盘据此得到同一集合。调用方已读检查点
+   * 时直接传入避免重复读盘。无检查点 / 旧检查点无该字段 / 读取失败 → undefined
+   *（调用方 fail-closed：不豁免、不隔离）。
+   */
+  private resolveBuildWorkset(buildId: string, outputRoot: string, checkpoint?: BuildCheckpoint | null): BuildRunState['workset'] | undefined {
+    const active = this.active.get(buildId)?.buildState?.workset;
+    if (active) return active;
+    let stored: BuildCheckpoint | null;
+    try {
+      stored = checkpoint !== undefined ? checkpoint : new BuildCheckpointStore(outputRoot).read(buildId);
+    } catch { return undefined; }
+    return stored && Array.isArray(stored.workset) ? new Map(stored.workset) : undefined;
+  }
+
+  /**
+   * P0.1b：最终发布的快照复核范围（工作集对齐）与豁免源回退。Leader 预检
+   * （executeLeaderPublishRequestInner，进入待确认态）与确认发布（releaseConfirmInner，
+   * 可能已脱离内存）共用本函数，两处门禁判定一致（F02/W5）。存在基准版本且有
+   * 工作集时，只有「必须验证」的源（工作集 ∪ 本轮写入及 staging 中新增/内容变化
+   * 文档引用的源 ∪ 无基准快照条目或哈希与冻结值不一致的源）按磁盘现状严格复核；
+   * 其余纯沿用源在构建期被外部修改只记 warn，发布读盘回退基准 release 的冻结内容
+   * （留待下次增量构建处理）。无基准版本 / 无工作集 → mustVerify=null（全库严格）。
+   */
+  private resolveFinalPublishSnapshot(input: {
+    buildId: string;
+    buildState: BuildRunState;
+    workset: BuildRunState['workset'] | undefined;
+    baseReleaseId: string | null;
+    baseManifest: KbManifest | null;
+    stagingRoot: string;
+    outputRoot: string;
+    knowledgeBaseRoot: string;
+    currentDocuments: import('../types/index.js').DocumentRecord[];
+  }): { publishSnapshot: RawSourceSnapshot; mustVerify: ReadonlySet<string> | null } {
+    const { buildId, buildState, workset, baseReleaseId, baseManifest, stagingRoot, outputRoot, knowledgeBaseRoot, currentDocuments } = input;
+    const baseSourceContents = baseReleaseId ? new KbVersionStore(outputRoot).readSourceContents(baseReleaseId) : {};
+    const scope = workset && baseManifest && baseReleaseId
+      ? finalSnapshotScope({ buildState, baseManifest, baseSourceContents, stagingRoot })
+      : null;
+    const exemptDrifted = scope
+      ? collectDriftedSources(buildState.snapshot, scope.exempt, knowledgeBaseRoot, this.deps.sheetCsvPaths, currentDocuments)
+      : [];
+    // 豁免且磁盘已变的沿用源：发布读盘一律回退基准冻结内容（评估后再漂移的
+    // 豁免源也懒回退），保证新 release 的 sourceSnapshot 哈希与 sourceContents 自洽。
+    const baseReleaseRoot = baseManifest && baseReleaseId ? resolveRelease(outputRoot, baseReleaseId).releaseDir : null;
+    const publishSnapshot = scope && baseReleaseRoot && exemptDrifted.length > 0
+      ? snapshotWithFrozenBaseline({
+        snapshot: buildState.snapshot, eligibleTokens: scope.exempt, frozenTokens: new Set(exemptDrifted),
+        releaseRoot: baseReleaseRoot,
+        freeze: (token) => {
+          try {
+            return frozenSourcesFromRelease({ releaseRoot: baseReleaseRoot, manifest: baseManifest!, sourceContents: baseSourceContents,
+              tokens: new Set([token]), verifyUnindexed: true, skipUnavailable: true }).get(token) ?? null;
+          } catch { return null; }
+        },
+      })
+      : buildState.snapshot;
+    if (exemptDrifted.length > 0) {
+      const names = exemptDrifted.map((token) => buildState.snapshot.get(token)?.relPath ?? token);
+      this.emitLog(buildId, 'warn', `构建期间 ${exemptDrifted.length} 个本轮未引用的沿用源在磁盘被修改（${names.slice(0, 5).join('、')}${names.length > 5 ? '…' : ''}）：本次发布沿用基准版本 ${baseReleaseId} 的不可变快照，留待下次增量构建处理`);
+    }
+    return { publishSnapshot, mustVerify: scope?.mustVerify ?? null };
   }
 
   private restoreCheckpointSnapshot(checkpoint: BuildCheckpoint, knowledgeBaseRoot: string, outputRoot: string): RawSourceSnapshot {
@@ -7001,6 +7297,8 @@ export class KbBuildService extends EventEmitter {
   /** 发布 release（public 供单测：manifest 生成 + 原子 CURRENT + 保留策略）。 */
   async publishRelease(input: {
     buildId: string;
+    /** F02（W5）：调用方已解析的工作集（如 releaseConfirmInner 从检查点恢复），避免重复读盘；缺省按内存→检查点解析。 */
+    workset?: BuildRunState['workset'];
     writtenPaths?: ReadonlySet<string>;
     reportWarnings?: KbBuildReportIssue[];
     gatePolicy?: import('./gate-policy.js').GatePolicy;
@@ -7099,6 +7397,8 @@ export class KbBuildService extends EventEmitter {
    */
   private async prepareKnowledgePublish(input: {
     buildId: string;
+    /** F02（W5）：调用方已解析的工作集（内存或检查点恢复）；缺省由本方法按内存→检查点解析。 */
+    workset?: BuildRunState['workset'];
     writtenPaths?: ReadonlySet<string>;
     reportWarnings?: KbBuildReportIssue[];
     gatePolicy?: import('./gate-policy.js').GatePolicy;
@@ -7649,7 +7949,10 @@ export class KbBuildService extends EventEmitter {
       return !old || sourceContentsChanged(old, source) || old.mediaHash !== source.mediaHash;
     }).map(source => source.objToken)) : undefined;
     for (const old of oldSources.keys()) if (!input.snapshot.get(old)) changedSources?.add(old);
-    for (const source of this.active.get(input.buildId)?.buildState?.workset.keys() ?? []) changedSources?.add(source);
+    // F02（W5）：工作集优先内存 entry，脱离内存（确认发布 60s 后/跨重启）时从检查点恢复，
+    // 与 Leader 预检的归因口径一致。
+    const workset = input.workset ?? this.resolveBuildWorkset(input.buildId, input.outputRoot);
+    for (const source of workset?.keys() ?? []) changedSources?.add(source);
     const attributable = gateAttribution({ current: compiled.knowledge, previous: previousKnowledge,
       draftPaths: input.mode === 'incremental' && draftEvidenceScopePaths !== undefined
         ? new Set(draftEvidenceScopePaths) : undefined, sourcePaths, changedSources });
@@ -7662,7 +7965,12 @@ export class KbBuildService extends EventEmitter {
         issue.message += `（原文档 ${previous.canonical.path}，对象「${previous.title}」）`;
       }
     }
-    const blocking = classified.blocking;
+    // P1.1b：标准门禁增量构建——完全未触及的纯沿用存量文档的历史声明问题
+    // 归入 warnings（report.json），不阻断本轮工作集发布。
+    const blocking = this.isolateCarriedDeclarationDebt({
+      buildId: input.buildId, workset, classified, policy, mode: input.mode, writtenPaths: input.writtenPaths,
+      baselineManifest, stagingRoot: input.stagingRoot, docs, knowledge: compiled.knowledge, previous: previousKnowledge, sourcePaths,
+    });
     const warnings = classified.warnings;
     input.reportWarnings?.push(...warnings.map(KbBuildService.knowledgeIssueToReport));
     const stage = input.publicationStage === 'progressive' ? this.active.get(input.buildId) : undefined;
@@ -7716,6 +8024,105 @@ export class KbBuildService extends EventEmitter {
     };
   }
 
+  /**
+   * P1.1b：标准门禁（strict=false）增量构建的「历史声明债务隔离」。
+   * 完全未触及的纯沿用存量文档 = 不在 writtenPaths、内容哈希与基准一致、且其
+   * sources 均不在工作集内的 staging 文档。这类文档携带的历史声明级问题（声明
+   * 结构规则族 CARRIED_DECLARATION_DEBT_RULES）归入 warnings，不阻断本轮发布；
+   * 以下情形维持既有阻断：strictGates=true、full 构建、无基准版本、非声明级
+   * 问题（证据/审查凭据/治理/sidecar）、include 展开失败等结构性问题、位于本轮
+   * 触及文档的问题，以及端点在本轮触及文档内或被本轮删除的跨文档问题。
+   * 「历史」= 同一问题已存在于基准 knowledge.json，或问题的全部端点均在本轮
+   * 触及面之外且非本轮删除。返回剩余的阻断清单。
+   */
+  private isolateCarriedDeclarationDebt(input: {
+    buildId: string;
+    /** F02（W5）：构建冻结的工作集（内存或检查点恢复）；缺失时不隔离（fail-closed）。 */
+    workset: BuildRunState['workset'] | undefined;
+    classified: { blocking: ValidationIssue[]; warnings: ValidationIssue[] };
+    policy: import('./gate-policy.js').GatePolicy;
+    mode: 'incremental' | 'full';
+    writtenPaths?: ReadonlySet<string>;
+    baselineManifest: KbManifest | null;
+    stagingRoot: string;
+    docs: CompilerDocInput[];
+    knowledge: KnowledgeManifest;
+    previous: KnowledgeManifest | null;
+    sourcePaths: ReadonlyMap<string, ReadonlySet<string>>;
+  }): ValidationIssue[] {
+    const { workset, classified, policy, mode, writtenPaths, baselineManifest, stagingRoot, docs, knowledge, previous, sourcePaths } = input;
+    if (policy.strict || mode !== 'incremental' || !baselineManifest || !writtenPaths || !previous || !workset) return classified.blocking;
+    if (classified.blocking.length === 0) return classified.blocking;
+    const baseDocs = new Map(baselineManifest.docs.map((doc) => [doc.path, doc]));
+    const untouched = new Set<string>();
+    for (const doc of docs) {
+      if (writtenPaths.has(doc.path)) continue;
+      if (baseDocs.get(doc.path)?.contentHash !== computeSourceHash(path.join(stagingRoot, 'docs', doc.path), [])) continue;
+      const sources = parseStdHeader(doc.content)?.sources ?? [];
+      if (sources.some((token) => workset.has(token))) continue;
+      untouched.add(doc.path);
+    }
+    if (untouched.size === 0) return classified.blocking;
+    const currentObjects = new Map(knowledge.objects.map((object) => [object.objectId, object]));
+    const oldObjects = new Map(previous.objects.map((object) => [object.objectId, object]));
+    const pathOf = (objectId: string | undefined): string | null => (objectId ? currentObjects.get(objectId)?.canonical?.path ?? null : null);
+    const relationOf = (issue: ValidationIssue) => knowledge.relations.find((edge) => edge.edgeId === issue.edgeId);
+    const presentationOf = (issue: ValidationIssue) => knowledge.presentations.find((item) => item.presentationId === issue.edgeId);
+    const coverageOf = (issue: ValidationIssue) => knowledge.coverage.find((item) => item.itemId === issue.edgeId);
+    const locatedInUntouched = (issue: ValidationIssue): boolean => {
+      const byDoc = issue.docPath ?? pathOf(issue.objectId);
+      if (byDoc) return untouched.has(byDoc);
+      if (!issue.edgeId) return false;
+      // 无 docPath/objectId（如关系边）：按 edgeId 解析宿主文档/来源文档
+      const relation = relationOf(issue);
+      const presentation = presentationOf(issue);
+      const owner = relation ? pathOf(relation.fromObjectId) : presentation ? pathOf(presentation.ownerObjectId) : null;
+      if (owner) return untouched.has(owner);
+      const paths = coverageOf(issue) ? sourcePaths.get(coverageOf(issue)!.sourceRef.sourceId) : undefined;
+      return !!paths?.size && [...paths].every((docPath) => untouched.has(docPath));
+    };
+    const oldIssues = new Set(validateKnowledgeGraph(previous).map(carriedDebtIssueKey));
+    const endpointsOf = (issue: ValidationIssue): string[] | null => {
+      if (!issue.edgeId) return issue.objectId ? [issue.objectId] : null;
+      const relation = relationOf(issue);
+      if (relation) return [relation.fromObjectId, relation.toObjectId];
+      const presentation = presentationOf(issue);
+      if (presentation) return [presentation.ownerObjectId, ...(presentation.targetObjectId ? [presentation.targetObjectId] : [])];
+      const coverage = coverageOf(issue);
+      if (!coverage) return issue.objectId ? [issue.objectId] : null;
+      const paths = sourcePaths.get(coverage.sourceRef.sourceId);
+      if (!paths?.size || [...paths].some((docPath) => !untouched.has(docPath))) return null;
+      return [...coverage.targetObjectIds];
+    };
+    const historical = (issue: ValidationIssue): boolean => {
+      if (oldIssues.has(carriedDebtIssueKey(issue))) return true;
+      const endpoints = endpointsOf(issue);
+      if (!endpoints) return false;
+      // 端点在本轮触及文档内 → 本轮改动所致；端点曾存在而现在消失 → 本轮删除：均维持阻断
+      return endpoints.every((id) => (currentObjects.has(id)
+        ? (() => { const docPath = pathOf(id); return !!docPath && untouched.has(docPath); })()
+        : !oldObjects.has(id)));
+    };
+    const remaining: ValidationIssue[] = [];
+    const demoted: ValidationIssue[] = [];
+    for (const issue of classified.blocking) {
+      const family = issue.rule ?? issue.code;
+      const structural = issue.code === 'kb_restatement_stale' && issue.field === 'targetObjectId';
+      if (!CARRIED_DECLARATION_DEBT_RULES.has(family) || structural || !locatedInUntouched(issue) || !historical(issue)) {
+        remaining.push(issue);
+        continue;
+      }
+      const warning: ValidationIssue = { ...issue, severity: 'warning', demotedFrom: 'blocking' };
+      classified.warnings.push(warning);
+      demoted.push(warning);
+    }
+    if (demoted.length > 0) {
+      const codes = [...new Set(demoted.map((issue) => issue.rule ?? issue.code))];
+      this.emitLog(input.buildId, 'warn', `标准门禁增量构建：${demoted.length} 个历史声明问题（${codes.join('、')}）位于本轮未触及的沿用文档（${[...untouched].slice(0, 5).join('、')}${untouched.size > 5 ? '…' : ''}），已归入报告 warnings，不阻断本轮发布`);
+    }
+    return remaining;
+  }
+
   private async publishReleaseInner(
     input: Parameters<KbBuildService['publishRelease']>[0],
     docsDir: string,
@@ -7729,6 +8136,7 @@ export class KbBuildService extends EventEmitter {
     //（发布正文为编译产物；staging 草稿保留供恢复）；无声明 → v1 不变。
     const knowledgePlan = await this.prepareKnowledgePublish({
       buildId: input.buildId,
+      workset: input.workset,
       writtenPaths: input.writtenPaths,
       reportWarnings: input.reportWarnings,
       gatePolicy: input.gatePolicy,
@@ -8024,6 +8432,17 @@ export class KbBuildService extends EventEmitter {
   }
 }
 
+class VerifiedSourceChange extends ToolError {
+  constructor(message: string) {
+    super('source_changed_during_build', message, 409);
+  }
+}
+
+function isVerifiedSourceChange(error: unknown): error is VerifiedSourceChange | PathGuardError {
+  return error instanceof VerifiedSourceChange
+    || (error instanceof PathGuardError && error.code === 'source_changed_during_build');
+}
+
 class CancelledError extends Error {
   constructor() {
     super('构建已取消');
@@ -8128,8 +8547,11 @@ export function verifySnapshotIntact(
       } catch {
         throw new ToolError('source_changed_during_build', `发布前复核无法读取所选源或其附件：${source.relPath}`, 409);
       }
-      if (!current || current.contentHash !== source.contentHash) {
+      if (!current) {
         throw new ToolError('source_changed_during_build', `发布前复核发现所选源已变更或不可读取：${source.relPath}`, 409);
+      }
+      if (current.contentHash !== source.contentHash) {
+        throw new VerifiedSourceChange(`发布前复核发现所选源已变更：${source.relPath}（期望 ${source.contentHash.slice(0, 16)}… 实际 ${current.contentHash.slice(0, 16)}…）`);
       }
       const snapshotPath = path.resolve(rootReal, source.relPath);
       const currentPath = path.resolve(rootReal, current.relPath);
@@ -8159,11 +8581,7 @@ export function verifySnapshotIntact(
       rootReal,
     );
     if (currentHash !== source.contentHash) {
-      throw new ToolError(
-        'source_changed_during_build',
-        `发布前复核发现源已变更: ${source.relPath}（期望 ${source.contentHash.slice(0, 16)}… 实际 ${currentHash.slice(0, 16)}…）`,
-        409,
-      );
+      throw new VerifiedSourceChange(`发布前复核发现源已变更: ${source.relPath}（期望 ${source.contentHash.slice(0, 16)}… 实际 ${currentHash.slice(0, 16)}…）`);
     }
     // S3（§3.4）：有 mediaHash 的源同步复核图片字节——构建中图片被替换
     // 同样不得切换 CURRENT（主文档字节可能未变）。
@@ -8214,6 +8632,114 @@ function verifyBuildSnapshotIntact(
     { knowledgeBaseRoot, sheetCsvPaths });
   return verifySnapshotIntact(selected, knowledgeBaseRoot, sheetCsvPaths,
     currentDocuments.filter((doc) => selectedTokens.has(doc.objToken)));
+}
+
+/** P0.1b：staging/docs 下的 .md 相对路径清单（与 manifest docs 口径：发布
+ * contentHash = computeSourceHash(file)）。 */
+function listStagingDocPaths(stagingRoot: string): string[] {
+  const docsDir = path.join(stagingRoot, 'docs');
+  const paths: string[] = [];
+  const walk = (dir: string, prefix: string): void => {
+    if (!fs.existsSync(dir)) return;
+    for (const name of fs.readdirSync(dir).sort()) {
+      const child = path.join(dir, name);
+      if (fs.lstatSync(child).isDirectory()) walk(child, `${prefix}${name}/`);
+      else if (name.endsWith('.md')) paths.push(`${prefix}${name}`);
+    }
+  };
+  walk(docsDir, '');
+  return paths;
+}
+
+/** P0.1b：最终发布的快照复核范围（工作集对齐）。
+ * - mustVerify：必须按磁盘现状严格复核的源——工作集全部源 ∪ 本轮 writtenPaths
+ *   及 staging 中相比基准新增/内容变化文档在标准头 sources 中引用的全部源 ∪
+ *   基准无快照条目、无 sourceContents 或基准哈希与冻结哈希不一致的源；
+ * - exempt：其余纯沿用源（冻结哈希 == 基准哈希且有基准内容），磁盘漂移可回退。
+ * 无基准版本（或基准不可读）返回 null → 调用方按全库严格处理。 */
+function finalSnapshotScope(input: {
+  buildState: BuildRunState;
+  baseManifest: KbManifest;
+  baseSourceContents: SourceContents;
+  stagingRoot: string;
+}): { mustVerify: Set<string>; exempt: Set<string> } {
+  const { buildState, baseManifest, baseSourceContents, stagingRoot } = input;
+  const mustVerify = new Set(buildState.workset.keys());
+  const written = buildState.writtenPaths ?? new Set<string>();
+  const baseDocs = new Map(baseManifest.docs.map((doc) => [doc.path, doc]));
+  for (const docPath of listStagingDocPaths(stagingRoot)) {
+    if (!written.has(docPath) && baseDocs.get(docPath)?.contentHash === computeSourceHash(path.join(stagingRoot, 'docs', docPath), [])) continue;
+    const header = parseStdHeader(fs.readFileSync(path.join(stagingRoot, 'docs', docPath), 'utf8'));
+    for (const token of header?.sources ?? []) mustVerify.add(token);
+  }
+  const baseEntries = new Map(baseManifest.sourceSnapshot.map((entry) => [entry.objToken, entry]));
+  for (const source of buildState.snapshot.entries) {
+    const base = baseEntries.get(source.objToken);
+    if (!base || base.contentHash !== source.contentHash || typeof baseSourceContents[source.objToken] !== 'string') {
+      mustVerify.add(source.objToken);
+    }
+  }
+  const exempt = new Set(buildState.snapshot.entries.map((source) => source.objToken).filter((token) => !mustVerify.has(token)));
+  return { mustVerify, exempt };
+}
+
+/** P0.1b：检测豁免沿用源中磁盘已漂移的源（文件缺失/越界、哈希、图片或白板
+ * 旁路变化、记录已移除）。只记录不阻断，调用方沿用基准冻结内容并记 warn。 */
+function collectDriftedSources(
+  snapshot: RawSourceSnapshot,
+  exemptTokens: ReadonlySet<string>,
+  knowledgeBaseRoot: string,
+  sheetCsvPaths: (objToken: string) => string[],
+  currentDocuments: import('../types/index.js').DocumentRecord[],
+): string[] {
+  if (exemptTokens.size === 0) return [];
+  const rootReal = fs.realpathSync.native(knowledgeBaseRoot);
+  const records = new Map(collectSourceCandidates(currentDocuments).map((record) => [record.objToken, record]));
+  const drifted: string[] = [];
+  for (const source of snapshot.entries) {
+    if (!exemptTokens.has(source.objToken)) continue;
+    const record = records.get(source.objToken);
+    let changed = !record || record.localRelPath !== source.relPath;
+    if (!changed) {
+      try {
+        const realPath = fs.realpathSync.native(path.join(rootReal, source.relPath));
+        changed = !isPathInside(rootReal, realPath) || !fs.statSync(realPath).isFile()
+          || computeSourceHash(realPath, sheetCsvPaths(source.objToken), rootReal) !== source.contentHash
+          || !verifyEntryMediaHash(rootReal, source)
+          || !verifyEntryWhiteboardTextHash(rootReal, source);
+      } catch {
+        changed = true;
+      }
+    }
+    if (changed) drifted.push(source.objToken);
+  }
+  return drifted;
+}
+
+/** P0.1b：最终发布前快照复核。mustVerify=null → 全库严格（既有语义）；否则
+ * 只对 mustVerify 源做磁盘哈希/身份复核（漂移即抛 source_changed_during_build），
+ * 豁免源已由 collectDriftedSources 记录；新增源计数仍按全快照口径。 */
+function verifyFinalBuildSnapshotIntact(
+  snapshot: RawSourceSnapshot,
+  knowledgeBaseRoot: string,
+  sheetCsvPaths: (objToken: string) => string[],
+  currentDocuments: import('../types/index.js').DocumentRecord[],
+  mustVerifyTokens: ReadonlySet<string> | null,
+): number {
+  if (!mustVerifyTokens) return verifySnapshotIntact(snapshot, knowledgeBaseRoot, sheetCsvPaths, currentDocuments);
+  verifyBuildSnapshotIntact(snapshot, knowledgeBaseRoot, sheetCsvPaths, currentDocuments, mustVerifyTokens);
+  const rootReal = fs.realpathSync.native(knowledgeBaseRoot);
+  let newSources = 0;
+  for (const record of collectSourceCandidates(currentDocuments)) {
+    if (snapshot.has(record.objToken)) continue;
+    try {
+      const real = fs.realpathSync.native(path.join(rootReal, record.localRelPath!));
+      if (isPathInside(rootReal, real) && fs.statSync(real).isFile()) newSources += 1;
+    } catch {
+      // 尚未完成同步或无法读取的新增源不计入提示。
+    }
+  }
+  return newSources;
 }
 
 export interface ValidateStagingOptions {

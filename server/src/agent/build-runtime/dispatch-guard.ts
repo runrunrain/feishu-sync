@@ -381,6 +381,12 @@ interface AdmissionDecision {
  * reserveUnackedSlot 记账；resume 恒无：原任务模型未知，记错池会误伤
  * 审查/修订优先级，过渡期由 amagi 队列兑底）。 */
   admitPool?: string;
+  /** 本次判定是否为审查/修订预留了空槽（拒绝文案与审计摘要用）。 */
+  reservedForPriority?: boolean;
+  /** 当前积压总数（待审 + 待修订）。 */
+  backlogTotal?: number;
+  /** 是否有 reviewer 在途（弹性保留槽判定依据）。 */
+  reviewerInflight?: boolean;
 }
 
 /**
@@ -388,6 +394,9 @@ interface AdmissionDecision {
  * - 新写作（task_submit writer/research）：池在途 +1 ≤ 池容量；且当存在
  *   待审/待修订文档时最多占容量 −1（为审查/修订保留至少 1 槽；无积压
  *   可占满）。
+ *   保留槽按需扣减（P2.1 弹性化）：仅积压 ≥2，或积压 1 且当前没有 reviewer
+ *   在途消化它时才扣；已有审查在途时释放满额并发；容量 ≤1 无槽可留，上限
+ *   保持 1（空载时拒写作会让「等完成通知」落空）。
  * - 独立审查（task_submit reviewer）与修订/续接（task_resume 一切）：
  *   优先类，只要池未满即放行，不受保留槽限制。
  * - 无死锁：准入只影响「派发时机」——任务终态后 host 快照释放槽；快照
@@ -415,7 +424,6 @@ function checkDispatchAdmission(input: {
   };
   const effectiveFor = (poolKey: string): number => (counts.get(poolKey) ?? 0) + unackedFor(poolKey);
   const capacityOf = (poolKey: string): number => dispatch.poolCapacities[poolKey];
-  const backlog = (snapshot!.pendingReview ?? 0) + (snapshot!.pendingRevision ?? 0) > 0;
   if (tool === 'task_resume') {
     // resume 池归属派发侧不可知：任一池有空槽即放行，全池满才拒。
     // 放行不记未入账（原任务模型未知，记错池会误伤审查/修订优先级；
@@ -437,12 +445,29 @@ function checkDispatchAdmission(input: {
   if (poolKey === undefined || capacity === undefined) return null; // 池映射不全：fail-open
   const priority = roleKey === 'reviewer';
   const effective = effectiveFor(poolKey);
-  const limit = priority ? capacity : backlog ? capacity - 1 : capacity;
-  const detail = `admission: pool=${poolKey} effective=${effective}/${capacity}${backlog ? '（待审/待修订积压，新写作上限 −1）' : ''}${priority ? '（审查优先）' : ''}`;
+  const backlogTotal = (snapshot!.pendingReview ?? 0) + (snapshot!.pendingRevision ?? 0);
+  // P2.1 弹性保留槽：只有「确实需要给即将派发的审查/修订留空槽」时才扣减——
+  // 积压 ≥2，或积压 1 且在途快照里没有 reviewer（diting）正在消化它。已有
+  // reviewer 在途时新写作可占满；容量 ≤1 时上限保持 1（单槽池无槽可留，空载
+  // 拒写作会让「等已有任务完成通知」落空，优先级交由 Leader 派发顺序决定）。
+  // F06（W5）精准化：在途 reviewer 只豁免「唯一积压项是待审」的情形；积压含待修订
+  // （由原作者 task_resume 续接，与在途 reviewer 无关）时仍保留 1 槽，避免修订续接
+  // 被新写作占满容量后多等一轮。
+  const reviewerInflight = snapshot!.inflight.some((entry) => Boolean(entry) && typeof entry === 'object'
+    && typeof entry.role === 'string' && config.roles[entry.role]?.key === 'reviewer');
+  const pendingReview = snapshot!.pendingReview ?? 0;
+  const pendingRevision = snapshot!.pendingRevision ?? 0;
+  const solePendingReviewHandled = backlogTotal === 1 && pendingReview === 1 && pendingRevision === 0 && reviewerInflight;
+  const reservedForPriority = !priority && capacity > 1 && backlogTotal > 0 && !solePendingReviewHandled;
+  const limit = priority ? capacity : reservedForPriority ? capacity - 1 : capacity;
+  const backlogNote = reservedForPriority
+    ? `（待审/待修订积压 ${backlogTotal}${reviewerInflight ? '，审查在途' : '，无审查在途'}，为审查与修订保留槽位，新写作上限 −1）`
+    : backlogTotal > 0 ? `（待审/待修订积压 ${backlogTotal}，${capacity > 1 ? '审查在途' : '容量 1 无槽可留'}，不保留槽）` : '';
+  const detail = `admission: pool=${poolKey} effective=${effective}/${capacity}${backlogNote}${priority ? '（审查优先）' : ''}`;
   if (effective + 1 > limit) {
     const reason = priority
       ? `本池在途任务已达容量（${effective}/${capacity}）。请等已有任务的完成通知后再派发审查。`
-      : `本模型池在途任务已达派发上限（${effective}/${capacity}${backlog ? '，且存在待审/待修订文档，已为审查与修订保留槽位' : ''}）。请等已有任务的完成通知再派发新写作；修订（task_resume 续接作者）与独立审查派发不受此限。`;
+      : `本模型池在途任务已达派发上限（${effective}/${capacity}${reservedForPriority ? '，且存在待审/待修订文档，已为审查与修订保留槽位' : ''}）。请等已有任务的完成通知再派发新写作；修订（task_resume 续接作者）与独立审查派发不受此限。`;
     return {
       allowed: false,
       code: priority ? 'dispatch_inflight_pool_saturated' : 'dispatch_inflight_write_exhausted',
@@ -453,7 +478,7 @@ function checkDispatchAdmission(input: {
   // 判定与记账分离（R3）：这里只判定不记账；admitPool 由 guardTaskSubmit
   // 在**全部校验通过、即将放行**时经 reserveUnackedSlot 预留，任何拒绝
   // 路径（模型/taskFile/范围等）都不占额度。
-  return { allowed: true, detail, admitPool: poolKey };
+  return { allowed: true, detail, admitPool: poolKey, reservedForPriority, backlogTotal, reviewerInflight };
 }
 
 /** 最终放行前预留一个未入账槽（仅 submit 全部校验通过后调用；TTL 见 unacknowledgedSubmits）。 */
@@ -672,11 +697,22 @@ export function guardTaskSubmit(
  * { handle, message, delivery?, model? }），守卫只校验模型覆盖。
  * 防御性：若模型面塞入 scope/workspace 等字段，直接删除（amagi schema
  * 本会拒绝，守卫提前剥离保证 dry-run 预检口径一致）。
+ *
+ * P0.4b 死句柄拦截：options.checkResumableHandle（扩展基于 <homeDir>/amagi/v2-store
+ * 的纯只读探针）判定该 handle 没有可续接会话（启动阶段即失败、未落盘会话）时
+ * 以 dispatch_resume_session_unavailable 拒绝，并在阻断原因里给出改派路径——
+ * amagi 对这类句柄只会回「未找到会话/无 sessionId」，Leader 盲目重试只会空转。
+ * 探针缺失/不拦截时行为与此前完全一致（交给 amagi 自身裁决）。
  */
 export function guardTaskResume(
   config: FrozenDispatchConfig,
   rawArgs: Record<string, unknown>,
-  options: { now?: () => string; inflight?: DispatchInflightSnapshot | null } = {},
+  options: {
+    now?: () => string;
+    inflight?: DispatchInflightSnapshot | null;
+    /** 死句柄探针：返回 { ok:false, reason } 即拒绝；缺省/ok:true 不拦截。 */
+    checkResumableHandle?: (handle: string) => { ok: boolean; reason?: string };
+  } = {},
 ): GuardDecision {
   const now = options.now?.() ?? new Date().toISOString();
   const args: Record<string, unknown> = { ...rawArgs };
@@ -696,6 +732,19 @@ export function guardTaskResume(
   };
   if (typeof args.handle !== 'string' || !args.handle) {
     return { decision: 'block', code: 'dispatch_resume_handle_missing', message: 'task_resume 缺少 handle', audit };
+  }
+  // P0.4b：死句柄拦截（探针由扩展注入；未注入/无法判定 → 不拦截，兼容既有 fixture）。
+  if (options.checkResumableHandle) {
+    const handle = args.handle as string;
+    const probe = options.checkResumableHandle(handle);
+    if (probe && probe.ok === false) {
+      return {
+        decision: 'block',
+        code: 'dispatch_resume_session_unavailable',
+        message: `目标任务 "${handle}" 未建立可续接会话${probe.reason ? `（${probe.reason}）` : ''}（可能启动阶段即失败）；请勿重复 task_resume，改用 task_submit 重新派发（若该任务已持有输出分配，请调用 build_assign_output 并传 revisionFallback: "session_unavailable" 接管）。`,
+        audit: { ...audit, changes: [...changes, `resume 会话探针：${probe.reason ?? 'session_unavailable'}`] },
+      };
+    }
   }
   // A2 在途准入：修订/续接为优先类（只受池容量硬上限约束，见 checkDispatchAdmission）。
   const admission = checkDispatchAdmission({

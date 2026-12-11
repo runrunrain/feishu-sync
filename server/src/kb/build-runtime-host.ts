@@ -972,7 +972,9 @@ export class BuildRuntimeHost {
     }
     if (record.type === 'actor_pending' || record.type === 'artifact_write_doc' || record.type === 'artifact_edit_doc'
       || record.type === 'artifact_delete_doc' || record.type === 'review_submitted' || record.type === 'handoff_submitted') {
-      return record.taskId ? this.makeEvent(session, 'task_activity', { nativeTaskId: record.taskId }) : null;
+      // kind：监督器区分「身份触达」（actor_pending，限流退出的子任务也会先触达 tools/list）
+      // 与真实推进（成果/审查/交接）——P3.2 连续失败冷却只把后者算作推进。
+      return record.taskId ? this.makeEvent(session, 'task_activity', { nativeTaskId: record.taskId, kind: record.type }) : null;
     }
     return null;
   }
@@ -1291,6 +1293,15 @@ export class BuildRuntimeHost {
       },
       restoreTaskObservations: restoreTaskCompletionObservations,
       dispatchStateChanged: () => this.writeDispatchInflightSnapshot(session, supervisor, (message) => input.log('warn', message)),
+      // P3.2：连续子任务失败退避冷却 → 成果账本审计事件（events.jsonl；宿主轮询忽略未知类型）
+      noteRateLimitCooldown: (state, message) => {
+        session.actorStore.appendEvent({
+          source: 'leader-rpc',
+          type: 'rate_limit_cooldown',
+          payload: { ...state, message },
+        });
+        session.actorStore.persist();
+      },
       actorSnapshot: () => BuildRuntimeHost.actorSnapshotOf(session.actorStore),
       exportActorPayload: () => session.actorStore.exportCheckpointPayload(),
     }, state, {});

@@ -213,7 +213,7 @@ lark-cli auth status --verify --json
 | `allowStandaloneKbMcp` | `true` | 从托盘退出后是否保留本机 HTTP MCP 独立监听 |
 | `cli.enabled` | `true` | 开启 `feishu-sync` 命令行访问与本地 shim 安装 |
 | `kbLanMcp.enabled` | `false` | 开启可信局域网只读 MCP 共享（默认端口 `47391`，最大会话 16） |
-| `standardKb.buildConcurrency` | `2` | 标准库构建并行度（1–6，兼容读取旧字段 `buildParallelism`） |
+| `standardKb.buildConcurrency` | `4` | 标准库构建并行度（1–6，兼容读取旧字段 `buildParallelism`） |
 | `feishuWrite.enabled` | `false` | 开启源文档写回飞书（需额外授权 `docx:document:write_only`） |
 | `feishuPublish.enabled` | `false` | 开启标准库反向发布到飞书知识库 |
 | `sync.whiteboardExport.enabled` | `true` | 白板旁路导出开关；失败只告警，正文仍保留 PNG 预览引用 |

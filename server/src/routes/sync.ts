@@ -189,6 +189,19 @@ syncRoutes.post('/api/sync', async (c) => {
     }, 400);
   }
 
+  // P0.1（B4 守卫缺口）：标准库构建活跃 → 正式落盘整体 409。构建中同步
+  // 改写原始源会让冻结快照漂移（source_changed_during_build 炸掉整单
+  // 构建）；dry-run 预览（apply!==true）与只读检测不受影响。与同文件
+  // whiteboard-backfill 同款探针：旧测试替身无此方法则不拦。
+  if (options.apply
+    && typeof localMapStore?.getActiveKbBuild === 'function'
+    && localMapStore.getActiveKbBuild() != null) {
+    return c.json({
+      error: 'kb_build_active',
+      message: '标准库构建进行中，暂不能执行同步落盘（可先执行预览，或待构建结束/取消后再试）',
+    }, 409);
+  }
+
   // Initialize M3 modules + v0.2.9 单通道 LLM stack.
   //
   // Flow chain:
@@ -251,6 +264,13 @@ syncRoutes.post('/api/sync/refresh-sheet', async (c) => {
     return c.json({ error: 'sheet_not_refreshable', message: '该表格没有可用的本地映射或云端节点，请先检测并同步。' }, 409);
   }
   if (store.isSyncBlocked?.(config.knowledgeBaseRoot, token)) return c.json({ error: 'source_blocked', message: '文档已被屏蔽，请先移出屏蔽名单。' }, 409);
+  // P0.1（B4 守卫缺口）：刷新工作簿同样重写原始源文件，构建活跃期 409。
+  if (typeof store.getActiveKbBuild === 'function' && store.getActiveKbBuild() != null) {
+    return c.json({
+      error: 'kb_build_active',
+      message: '标准库构建进行中，暂不能执行同步落盘（可先执行预览，或待构建结束/取消后再试）',
+    }, 409);
+  }
   try {
     const cloud = await client.getNode(record.wikiNodeToken);
     if (cloud.obj_token !== token || cloud.obj_type !== 'sheet' || cloud.obj_edit_time == null) {

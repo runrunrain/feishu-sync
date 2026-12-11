@@ -457,17 +457,21 @@ describe('A2 派发准入（dispatch 段 + 在途快照）', () => {
     expect(resume(config, withBacklog).decision).toBe('allow'); // 修订续接优先
   });
 
-  it('capacity=1：满载全拒；空载+积压 → 拒写作、放行审查与修订；空载无积压 → 放行写作', () => {
+  it('capacity=1：满载全拒；空载+积压 → 写作/审查/修订均放行（无槽可留，P2.1 弹性保留槽）；空载无积压 → 放行写作', () => {
     const config = samePoolConfig(1);
     const busy = snapshot({ inflight: [{ role: 'luban', state: 'running' }] });
     expect(submitWriter(config, busy).decision).toBe('block');
     expect(submitReviewer(config, busy).decision).toBe('block');
     expect(resume(config, busy).decision).toBe('block'); // 全池满才拒 resume
     const idleBacklog = snapshot({ pendingRevision: 1 });
-    expect(submitWriter(config, idleBacklog).decision).toBe('block');
+    // 容量 1 无槽可留：空载时拒写作会让「等已有任务完成通知」落空 → 放行（优先级交 Leader 派发顺序）
+    expect(submitWriter(config, idleBacklog).decision).toBe('allow');
+    resetDispatchGuardAdmissionState();
     // 单槽先到先得：同一轮先派审查后修订时修订等下一轮；此处分别独立评价
     expect(resume(config, idleBacklog).decision).toBe('allow');
+    resetDispatchGuardAdmissionState();
     expect(submitReviewer(config, idleBacklog).decision).toBe('allow');
+    resetDispatchGuardAdmissionState();
     // 空载无积压时写作可占满（seq 前进重置上一轮审查的未入账计数，独立评价）
     expect(submitWriter(config, snapshot({ seq: 2 })).decision).toBe('allow');
   });

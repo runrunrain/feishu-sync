@@ -25,7 +25,7 @@ function fixture() {
     pool: new AgentProcessPool({ maxConcurrentProcesses: 1 }),
     toolService: new AgentToolService({ dataRoot: root, documentsProvider: () => [] }),
     resolver: new PiRuntimeResolver(),
-    configProvider: () => ({ standardKb: { outputRoot } }) as never,
+    configProvider: () => ({ knowledgeBaseRoot: root, standardKb: { outputRoot } }) as never,
     documentsProvider: () => [], sheetCsvPaths: () => [],
     internalBaseUrl: () => '', extensionPath: () => null, promptAssets: () => null,
   });
@@ -64,4 +64,33 @@ it('automatically resumes a transient Leader timeout from the checkpoint and cap
   fs.rmSync(statePath);
   schedule(store, 'b_retry');
   expect(fs.existsSync(statePath)).toBe(false);
+});
+
+it('starts one fresh incremental build after confirmed source drift and safe Leader shutdown', async () => {
+  const { service, root, outputRoot, store } = fixture();
+  const create = vi.spyOn(service, 'createBuild').mockResolvedValue({ id: 'b_fresh' } as never);
+  const runtime = service as unknown as {
+    requestSourceRestart(entry: unknown, message: string): void;
+    restartAfterSourceChange(store: unknown, entry: unknown, outputRoot: string, knowledgeBaseRoot: string): Promise<void>;
+  };
+  const entry = {
+    id: 'b_retry', baseReleaseId: 'r_current', requestedMode: 'incremental', orchestrationMode: 'pi-amagi',
+    cancelController: new AbortController(),
+    leaderRun: { spec: { publicationPolicy: 'auto' }, termination: { state: 'unconfirmed' } },
+  };
+  fs.writeFileSync(path.join(outputRoot, 'CURRENT.json'), JSON.stringify({ releaseId: entry.baseReleaseId, publishedAt: '2026-12-03T00:00:00.000Z' }));
+
+  const retry = { ...entry, sourceRestartFrom: entry.id, cancelController: new AbortController() };
+  runtime.requestSourceRestart(retry, '源再次变化');
+  expect(retry.cancelController.signal.aborted).toBe(false);
+
+  runtime.requestSourceRestart(entry, '原始源哈希已变化');
+  expect(entry.cancelController.signal.aborted).toBe(true);
+  await runtime.restartAfterSourceChange(store, entry, outputRoot, root);
+  expect(create).not.toHaveBeenCalled();
+
+  entry.leaderRun.termination.state = 'confirmed';
+  await runtime.restartAfterSourceChange(store, entry, outputRoot, root);
+  expect(create).toHaveBeenCalledOnce();
+  expect(create).toHaveBeenCalledWith(store, { mode: 'incremental', confirm: 'BUILD' }, entry.id);
 });
