@@ -67,6 +67,14 @@ const LEADER_ROLE_LABEL: Record<string, string> = {
   luban: '鲁班（写作）', diting: '谛听（审查）', baize: '白泽（调研）',
 };
 
+/** 子任务失败诊断类别中文标签。 */
+const LEADER_FAILURE_CATEGORY_LABEL: Record<string, string> = {
+  'rate-limit': '模型限流',
+  authentication: '鉴权/策略拒绝',
+  network: '网络异常',
+  other: '模型请求异常',
+};
+
 /** 发布申请裁定状态（集成侧 LeaderPublishRequestSnapshot.status）。 */
 const LEADER_PUBLISH_STATUS_LABEL: Record<string, string> = {
   pending: '待裁定', accepted: '已接受', rejected: '已拒绝', not_wired: '发布管线未接线',
@@ -390,8 +398,16 @@ function RuntimeTaskRow({ task, successor, terminal, queueReason, historical = f
           {LEADER_ROLE_LABEL[task.role] ?? task.role}
           <span className="ml-1.5">· 子任务用量不经 Leader 事件（未知）</span>
         </span>
-        {(exec === 'error' || exec === 'failed') && task.rateLimitedModel ? (
-          <span className="break-all text-seal-2">模型限流 · {task.rateLimitedModel}</span>
+        {(exec === 'error' || exec === 'failed') && (task.failureDiagnostic || task.rateLimitedModel) ? (
+          <span
+            className="break-all text-seal-2"
+            title={task.failureDiagnostic?.summary}
+            data-testid="kb-runtime-task-diagnostic"
+          >
+            {task.failureDiagnostic
+              ? `${LEADER_FAILURE_CATEGORY_LABEL[task.failureDiagnostic.category] ?? task.failureDiagnostic.category}${task.failureDiagnostic.model ? ` · ${task.failureDiagnostic.model}` : ''}${task.failureDiagnostic.summary ? `：${task.failureDiagnostic.summary}` : ''}`
+              : `模型限流 · ${task.rateLimitedModel}`}
+          </span>
         ) : null}
         <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
           {successor ? <span title={`续接任务 ${successor.nativeTaskId}`}>由 {shortId(successor.nativeTaskId)} 继续处理</span> : null}

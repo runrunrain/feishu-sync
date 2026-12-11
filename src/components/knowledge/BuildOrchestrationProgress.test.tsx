@@ -480,6 +480,16 @@ describe('v2 Leader 监督运行进度（真实契约 GET /api/kb/builds/:id/lea
         makeLeaderTask({
           nativeTaskId: 'task-err', execState: 'error', status: 'confirmed', rateLimitedModel: 'gemini-3.8-flash',
         }),
+        makeLeaderTask({
+          nativeTaskId: 'task-auth',
+          execState: 'error',
+          status: 'confirmed',
+          failureDiagnostic: {
+            category: 'authentication',
+            model: 'gemini-4-hydrogen',
+            summary: '403: blocked_by_antigravity_coding_filter',
+          },
+        }),
         makeLeaderTask({ nativeTaskId: 'task-w-03', execState: 'running', parentTaskId: 'task-w-01' }),
         makeLeaderTask({ nativeTaskId: 'task-gone', execState: null, status: 'revoked' }),
       ],
@@ -489,13 +499,15 @@ describe('v2 Leader 监督运行进度（真实契约 GET /api/kb/builds/:id/lea
       root.render(<BuildOrchestrationProgress build={makeBuild({ id: 'kb-v2', orchestrationMode: 'pi-amagi' })} />);
     });
     const tasks = [...host.querySelectorAll('[data-testid="kb-runtime-task"]')];
-    expect(tasks).toHaveLength(6);
-    expect(host.querySelector('[data-testid="kb-runtime-plan-count"]')?.textContent).toContain('当前计划 5 项');
+    expect(tasks).toHaveLength(7);
+    expect(host.querySelector('[data-testid="kb-runtime-plan-count"]')?.textContent).toContain('当前计划 6 项');
     // native execState=error（真实链路实测）：中文标签 + 语气与 failed 同级（异常终态）。
     const errored = host.querySelector('[data-task-id="task-err"]');
     expect(errored?.textContent).toContain('异常');
     expect(errored?.textContent).toContain('模型限流 · gemini-3.8-flash');
     expect(errored?.querySelector('.text-seal-2')?.textContent).toContain('异常'); // bad tone（与 failed 同级）
+    const authErrored = host.querySelector('[data-task-id="task-auth"]');
+    expect(authErrored?.textContent).toContain('鉴权/策略拒绝 · gemini-4-hydrogen：403: blocked_by_antigravity_coding_filter');
     const running = host.querySelector('[data-task-id="task-w-01"]');
     expect(running?.getAttribute('data-exec')).toBe('running');
     expect(running?.getAttribute('data-actor-status')).toBe('confirmed');

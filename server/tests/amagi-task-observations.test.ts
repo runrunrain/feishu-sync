@@ -2,7 +2,7 @@ import { afterEach, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { dispatchedTaskState, projectLeaderTasks, restoreTaskCompletionObservations, taskCompletionObservation } from '../src/kb/amagi-task-observations.js';
+import { dispatchedTaskState, projectLeaderTasks, readTaskFailureDiagnostic, restoreTaskCompletionObservations, taskCompletionObservation } from '../src/kb/amagi-task-observations.js';
 import { BuildRuntimeHost } from '../src/kb/build-runtime-host.js';
 import { BuildActorStore } from '../src/kb/build-actors.js';
 import type { RuntimeBinding } from '../src/agent/build-runtime/contracts.js';
@@ -72,6 +72,60 @@ it('projects a rate-limited task from its runtime archive even if the completion
   expect(projectLeaderTasks(binding, [actor])[0].rateLimitedModel).toBeUndefined();
   writeMetadata(id, 'authentication');
   expect(projectLeaderTasks(binding, [actor])[0].rateLimitedModel).toBeUndefined();
+});
+
+it('projects failureDiagnostic for authentication/rate-limit/network/other with scrubbed result.md summary', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'task-diag-'));
+  roots.push(root);
+  const artifacts = path.join(root, 'amagi', 'artifacts', id);
+  fs.mkdirSync(artifacts, { recursive: true });
+  const metaFile = path.join(artifacts, 'metadata.json');
+  const resultFile = path.join(artifacts, 'result.md');
+  const binding = { agentDir: root, runtimeEpoch: 1 } as RuntimeBinding;
+  const actor: LeaderActorRecord = {
+    ...actors[0], generation: 1, runtimeEpoch: 1, status: 'confirmed',
+    execState: 'error', parentTaskId: null, lastEventAt: '2026-12-11T11:01:22Z',
+  };
+
+  for (const category of ['authentication', 'rate-limit', 'network', 'other'] as const) {
+    fs.writeFileSync(metaFile, JSON.stringify({
+      taskId: id,
+      providerDiagnostic: { latest: { category, model: { id: 'gemini-4-hydrogen' } } },
+    }));
+    fs.writeFileSync(resultFile, '403: {"message":"request blocked","code":"blocked_by_antigravity_coding_filter"}');
+    const projected = projectLeaderTasks(binding, [actor])[0];
+    expect(projected.failureDiagnostic).toEqual({
+      category,
+      model: 'gemini-4-hydrogen',
+      summary: '403: {"message":"request blocked","code":"blocked_by_antigravity_coding_filter"}',
+    });
+    expect(projected.rateLimitedModel).toBe(category === 'rate-limit' ? 'gemini-4-hydrogen' : undefined);
+  }
+
+  // Secret scrubbing preserves error codes while redacting credentials
+  fs.writeFileSync(resultFile, 'Authorization: Bearer secret-token-123456\napi_key="sk-abcdef1234567890" code=blocked_by_antigravity_coding_filter');
+  const scrubbed = readTaskFailureDiagnostic(binding, actor);
+  expect(scrubbed?.summary).toContain('Bearer [REDACTED]');
+  expect(scrubbed?.summary).toContain('[REDACTED]');
+  expect(scrubbed?.summary).toContain('blocked_by_antigravity_coding_filter');
+  expect(scrubbed?.summary).not.toContain('secret-token-123456');
+  expect(scrubbed?.summary).not.toContain('sk-abcdef1234567890');
+
+  // Oversized or missing result.md preserves metadata diagnostic without summary
+  fs.writeFileSync(resultFile, 'x'.repeat(17 * 1024));
+  expect(readTaskFailureDiagnostic(binding, actor)).toEqual({ category: 'other', model: 'gemini-4-hydrogen' });
+
+  fs.rmSync(resultFile);
+  expect(readTaskFailureDiagnostic(binding, actor)).toEqual({ category: 'other', model: 'gemini-4-hydrogen' });
+
+  // Symlinked result.md is ignored while metadata diagnostic remains intact
+  const outside = path.join(root, 'outside.md');
+  fs.writeFileSync(outside, 'leaked');
+  let linked = true;
+  try { fs.symlinkSync(outside, resultFile); } catch { linked = false; }
+  if (linked) {
+    expect(readTaskFailureDiagnostic(binding, actor)).toEqual({ category: 'other', model: 'gemini-4-hydrogen' });
+  }
 });
 
 it('real host conversion forwards queued dispatch and custom completion into supervisor events', () => {

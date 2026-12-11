@@ -47,10 +47,15 @@ import type {
   LeaderRunCheckpointState,
   LeaderRunMaterial,
   LeaderRunProgressDto,
+  LeaderTaskFailureDiagnostic,
 } from '../types/agent-knowledge.js';
 import type { AgentProcessPool, PoolSlot } from '../agent/agent-process-pool.js';
 import { ToolError } from '../agent/agent-tool-service.js';
-import { projectLeaderTasks } from './amagi-task-observations.js';
+import {
+  formatTaskFailureCategory,
+  projectLeaderTasks,
+  readTaskFailureDiagnostic,
+} from './amagi-task-observations.js';
 
 /** 宿主回调（build-runtime-host 提供；全部真实实现，无脚本假件语义）。 */
 export interface LeaderSupervisorCallbacks {
@@ -198,6 +203,9 @@ export class BuildLeaderSupervisor {
   private cooldownBackoffMs = 0;
   /** 已提示过的退避档位：同一档位内继续失败只记日志，不重复 nudge Leader。 */
   private notifiedCooldownBackoffMs = 0;
+  /** 连续鉴权/策略拒绝（401/403 确定性拒绝）计数与单次提示标记。 */
+  private consecutiveAuthFailures = 0;
+  private notifiedAuthRejection = false;
 
   private readonly resumeReconcileTimeoutMs: number;
 
@@ -660,7 +668,19 @@ export class BuildLeaderSupervisor {
         // F05（W5）：cancelled / interrupted / blocked 不是推进信号——它们多由 Leader 主动
         // 收回或限流退避引发，若清零会让冷却窗口在连续失败期间被反复重置。
         if (event.type === 'task_state' && (status === 'failed' || status === 'error')) {
-          this.trackTaskSignal('failed');
+          const failedActor = actor ?? this.state.actors.find((candidate) => candidate.nativeTaskId === taskId) ?? null;
+          const diagnostic = failedActor
+            ? readTaskFailureDiagnostic(this.activeBinding ?? this.state.binding, failedActor)
+            : null;
+          if (diagnostic) {
+            const shortTask = taskId.slice(0, 8);
+            const role = failedActor?.role ?? 'unknown';
+            const categoryLabel = formatTaskFailureCategory(diagnostic.category);
+            const modelPart = diagnostic.model ? `，模型 ${diagnostic.model}` : '';
+            const summaryPart = diagnostic.summary ? `：${diagnostic.summary}` : '';
+            this.cb.log('warn', `子任务 ${role}/${shortTask} 异常结束（${categoryLabel}${modelPart}）${summaryPart}`);
+          }
+          this.trackTaskSignal('failed', diagnostic);
         } else if ((event.type === 'task_state' && status === 'done') || (event.type === 'task_activity' && payload.kind !== 'actor_pending')) {
           this.trackTaskSignal('progress');
         }
@@ -774,7 +794,7 @@ export class BuildLeaderSupervisor {
    * scheduleMs 末项封顶；每升一档提示 Leader 一次（日志 + 宿主审计事件 + nudge），
    * 同档继续失败只记日志；任一成功/推进即清零。
    */
-  private trackTaskSignal(kind: 'failed' | 'progress'): void {
+  private trackTaskSignal(kind: 'failed' | 'progress', diagnostic: LeaderTaskFailureDiagnostic | null = null): void {
     if (kind === 'progress') {
       if (this.consecutiveTaskFailures > 0 || this.cooldownUntilMs !== null) {
         this.cb.log('info', '子任务正常推进/成功结算，连续失败计数与退避冷却已清零');
@@ -783,8 +803,26 @@ export class BuildLeaderSupervisor {
       this.cooldownUntilMs = null;
       this.cooldownBackoffMs = 0;
       this.notifiedCooldownBackoffMs = 0;
+      this.consecutiveAuthFailures = 0;
+      this.notifiedAuthRejection = false;
       return;
     }
+    if (diagnostic?.category === 'authentication') {
+      this.consecutiveAuthFailures += 1;
+      if (this.consecutiveAuthFailures >= RATE_LIMIT_COOLDOWN.threshold && !this.notifiedAuthRejection) {
+        this.notifiedAuthRejection = true;
+        const modelPart = diagnostic.model ? `（模型 ${diagnostic.model}）` : '';
+        const detailPart = diagnostic.summary ? `：${diagnostic.summary}` : '';
+        const message = `检测到连续 ${this.consecutiveAuthFailures} 个子任务因模型接口鉴权或网关策略拒绝失败${modelPart}${detailPart}。此类 401/403 属于确定性拒绝，退避冷却或原样重试不会生效；请停止继续向该模型派发新任务，若无可用备用冻结模型，请调用 build_issues_submit 记录阻断原因后结束本轮，由用户核查提供商密钥、网关访问策略或切换角色模型。`;
+        this.cb.log('error', message);
+        void this.cb.nudge(this.activeBinding, message).catch((error) => {
+          this.cb.log('warn', `鉴权/策略拒绝提示注入失败：${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+      return;
+    }
+    this.consecutiveAuthFailures = 0;
+    this.notifiedAuthRejection = false;
     this.consecutiveTaskFailures += 1;
     if (this.consecutiveTaskFailures < RATE_LIMIT_COOLDOWN.threshold) return;
     const step = this.consecutiveTaskFailures - RATE_LIMIT_COOLDOWN.threshold;
@@ -797,7 +835,12 @@ export class BuildLeaderSupervisor {
       return;
     }
     this.notifiedCooldownBackoffMs = backoffMs;
-    const message = `检测到连续 ${this.consecutiveTaskFailures} 个子任务以失败终态结束且期间无子任务成功（疑似模型接口限流或启动期失败），已进入 ${Math.round(backoffMs / 1000)}s 退避冷却（至 ${snapshot.cooldownUntil}）。请暂缓密集派发新任务；冷却结束后先小批量重试，优先复用已建会话的 task_resume，仍失败请保存检查点并报告原因。`;
+    const reasonText = diagnostic?.category === 'rate-limit'
+      ? `模型接口限流${diagnostic.model ? `：${diagnostic.model}` : ''}`
+      : diagnostic?.category === 'network'
+        ? `模型接口网络异常${diagnostic.model ? `：${diagnostic.model}` : ''}`
+        : '疑似模型接口限流或启动期失败';
+    const message = `检测到连续 ${this.consecutiveTaskFailures} 个子任务以失败终态结束且期间无子任务成功（${reasonText}），已进入 ${Math.round(backoffMs / 1000)}s 退避冷却（至 ${snapshot.cooldownUntil}）。请暂缓密集派发新任务；冷却结束后先小批量重试，优先复用已建会话的 task_resume，仍失败请保存检查点并报告原因。`;
     this.cb.log('warn', message);
     try {
       this.cb.noteRateLimitCooldown?.(snapshot, message);

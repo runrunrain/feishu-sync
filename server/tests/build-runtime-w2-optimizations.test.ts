@@ -684,6 +684,86 @@ describe('P3.2 Leader 监督连续子任务失败退避冷却', () => {
     expect(seen[3]).toMatchObject({ active: true, consecutiveFailures: 3 }); // blocked 不清零
     expect(seen[4]).toEqual({ active: false, consecutiveFailures: 0, cooldownUntil: null, backoffMs: 0 }); // done 才清零
   });
+
+  it('连续鉴权/策略拒绝（401/403）直接上报真实错误并提示一次，不进入限流冷却', async () => {
+    const agentDir = tempRoot('auth-reject');
+    const ids = [
+      '11111111-1111-4111-8111-111111111111',
+      '22222222-2222-4222-8222-222222222222',
+      '33333333-3333-4333-8333-333333333333',
+      '44444444-4444-4444-8444-444444444444',
+      '55555555-5555-4555-8555-555555555555',
+      '66666666-6666-4666-8666-666666666666',
+      '77777777-7777-4777-8777-777777777777',
+    ];
+    for (const taskId of ids) {
+      const dir = path.join(agentDir, 'amagi', 'artifacts', taskId);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'metadata.json'), JSON.stringify({
+        taskId,
+        providerDiagnostic: { latest: { category: 'authentication', model: { id: 'gemini-4-hydrogen' } } },
+      }));
+      fs.writeFileSync(
+        path.join(dir, 'result.md'),
+        '403: {"message":"request blocked because it matches a configured non-Antigravity coding software keyword","code":"blocked_by_antigravity_coding_filter"}',
+      );
+    }
+
+    const state = freshLeaderRunState(specFixture('b_w2auth'), { mode: 'full', sourceSnapshotHash: 'a'.repeat(64), baseReleaseId: null });
+    const logs: string[] = [];
+    const nudges: string[] = [];
+    const cooldownNotices: RateLimitCooldownState[] = [];
+    const cooldownSnapshots: Array<RateLimitCooldownState | undefined> = [];
+    let seq = 0;
+    const ev = (type: 'task_created' | 'task_state', taskId: string, extra: Record<string, unknown> = {}): RuntimeEvent => ({
+      source: 'leader-rpc', type, generation: 1, eventId: `a${++seq}`, taskId, receivedAt: new Date().toISOString(),
+      payload: { nativeTaskId: taskId, ...extra },
+    } as RuntimeEvent);
+    const supervisor = new BuildLeaderSupervisor({
+      pool: new AgentProcessPool(),
+      log: (level, message) => logs.push(`${level}:${message}`),
+      persistCheckpoint: () => undefined,
+      revokeCredentials: () => undefined,
+      startLeader: async () => ({
+        buildId: 'b_w2auth', generation: 1, runtimeEpoch: 1, agentDir, workDir: path.join(agentDir, 'work'),
+        leaderSessionId: 's1', leaderPid: null, resumeCapability: { session: true, artifact: true },
+      } satisfies RuntimeBinding),
+      cancelLeader: async () => ({ leaderExit: null, credentialsRevoked: true, residualNote: 'fixture' }),
+      events: () => (async function* (): AsyncGenerator<RuntimeEvent> {
+        for (const taskId of ids.slice(0, 4)) {
+          yield ev('task_created', taskId, { role: 'luban', execState: 'running' });
+          yield ev('task_state', taskId, { status: 'error' });
+          cooldownSnapshots.push(supervisor.progress().rateLimitCooldown);
+        }
+        yield ev('task_created', ids[4], { role: 'diting', execState: 'running' });
+        yield ev('task_state', ids[4], { status: 'done' });
+        for (const taskId of ids.slice(4)) {
+          if (taskId === ids[4]) continue;
+          yield ev('task_created', taskId, { role: 'luban', execState: 'running' });
+          yield ev('task_state', taskId, { status: 'error' });
+        }
+        // 再凑齐第 3 个 auth 失败（ids[4] 之前的第 3 个在前面，这里再发第 3 个验证 done 后重置）
+        yield ev('task_state', ids[0], { status: 'error' });
+      })(),
+      nudge: async (_binding, message) => { nudges.push(message); },
+      currentRuntimeFreeze: () => ({ piVersion: '1.4.0', amagiContentHash: 'p'.repeat(64), agentDirConfigHash: 'c'.repeat(64), workflowRevision: 'f'.repeat(64) }),
+      actorSnapshot: () => ({ acceptedDocumentCount: 0, openBlockingCount: 0, activeAssignments: 0 }),
+      noteRateLimitCooldown: (cooldownState) => cooldownNotices.push(cooldownState),
+    }, state, { idleGraceMs: 60_000 });
+    await supervisor.run({ spec: state.spec, signal: new AbortController().signal, resumeMode: 'fresh' });
+
+    for (const snap of cooldownSnapshots) {
+      expect(snap).toEqual({ active: false, consecutiveFailures: 0, cooldownUntil: null, backoffMs: 0 });
+    }
+    expect(cooldownNotices).toHaveLength(0);
+    expect(logs.some((line) => line.includes('限流冷却'))).toBe(false);
+    expect(logs.some((line) => line.startsWith('warn:') && line.includes('鉴权/策略拒绝') && line.includes('gemini-4-hydrogen') && line.includes('blocked_by_antigravity_coding_filter'))).toBe(true);
+    // 第一次连续 3 次通知 1 次（第 4 次不重发）；done 清零后再次连续 3 次再通知 1 次
+    expect(logs.filter((line) => line.startsWith('error:') && line.includes('确定性拒绝'))).toHaveLength(2);
+    expect(nudges).toHaveLength(2);
+    expect(nudges[0]).toContain('401/403');
+    expect(nudges[0]).toContain('build_issues_submit');
+  });
 });
 
 

@@ -21,11 +21,14 @@ if (!(import.meta as ImportMeta & { env: { DEV: boolean } }).env.DEV) {
 }
 
 // ---- mock state (switchable from the control bar) ------------------------
-type Scene = 'running' | 'idle-reminded' | 'cancelling' | 'ended' | 'unavailable'
+type Scene = 'running' | 'idle-reminded' | 'cancelling' | 'ended' | 'unavailable' | 'auth-blocked'
 type HostState = 'installed' | 'not-installed' | 'unwired' | 'probe-error'
-let scene: Scene = 'running'
+const initialSceneParam = new URLSearchParams(window.location.search).get('scene')
+let scene: Scene = initialSceneParam === 'idle-reminded' || initialSceneParam === 'cancelling' || initialSceneParam === 'ended' || initialSceneParam === 'unavailable' || initialSceneParam === 'auth-blocked'
+  ? initialSceneParam
+  : 'running'
 let hostState: HostState = 'installed'
-let buildStatus: 'running' | 'failed' | 'published' = 'running'
+let buildStatus: 'running' | 'failed' | 'published' = scene === 'ended' ? 'published' : scene === 'idle-reminded' || scene === 'auth-blocked' ? 'failed' : 'running'
 const t0 = Date.now()
 
 let standardKb: Record<string, unknown> = {
@@ -112,6 +115,43 @@ function leaderProgressDto(): KbLeaderRunProgressDto {
       termination: 'cancelling',
       eventCursor: { 'leader-rpc': 'evt-60' },
       updatedAt: '2026-11-02T09:00:01Z',
+    }
+  }
+  if (scene === 'auth-blocked') {
+    return {
+      buildId: BUILD_ID, orchestrationMode: 'pi-amagi', generation: 1,
+      leader: { sessionId: 'sess-8f21c4aa9e', pid: 4310, resumeCapability: 'artifact' },
+      tasks: [
+        makeTask({
+          nativeTaskId: '34f2f418-caf5-462e-9272-c897820615ee',
+          execState: 'error',
+          status: 'confirmed',
+          failureDiagnostic: {
+            category: 'authentication',
+            model: 'gemini-4-hydrogen',
+            summary: '403: {"message":"request blocked because it matches a configured non-Antigravity coding software keyword","type":"invalid_request_error","param":"","code":"blocked_by_antigravity_coding_filter"}',
+          },
+        }),
+        makeTask({
+          nativeTaskId: '39c75210-362b-47bd-8e16-25efd589b9e7',
+          execState: 'error',
+          status: 'confirmed',
+          failureDiagnostic: {
+            category: 'rate-limit',
+            model: 'glm-5.4',
+            summary: '429 Too Many Requests',
+          },
+          rateLimitedModel: 'glm-5.4',
+        }),
+      ],
+      rounds: { started: 2, ended: 2 },
+      idle: { remindedAt: null, lastActivityAt: '2026-12-11T11:08:00Z' },
+      publishRequest: null,
+      summary: { acceptedDocumentCount: 0, openBlockingCount: 1, activeAssignments: 0, queueReason: null, lastUsage: { inputTokens: 3_574, outputTokens: 16_608, at: '2026-12-11T11:01:20Z' }, cumulativeUsage: null },
+      endedReason: 'cancelled',
+      termination: 'finished',
+      eventCursor: { 'leader-rpc': 'evt-15' },
+      updatedAt: '2026-12-11T11:08:01Z',
     }
   }
   if (scene === 'idle-reminded') {
@@ -263,6 +303,7 @@ function ControlBar({ onBump }: { onBump: () => void }) {
       <span className="text-[11px] text-ink-faint">场景：</span>
       {([
         ['running', '监督中'],
+        ['auth-blocked', '鉴权拒绝'],
         ['idle-reminded', '空闲提醒'],
         ['cancelling', '终止中'],
         ['ended', '已收束'],
@@ -271,7 +312,7 @@ function ControlBar({ onBump }: { onBump: () => void }) {
         <button key={item} type="button" className={btn(scene === item)}
           onClick={() => {
             scene = item
-            buildStatus = item === 'ended' ? 'published' : item === 'idle-reminded' ? 'failed' : 'running'
+            buildStatus = item === 'ended' ? 'published' : item === 'idle-reminded' || item === 'auth-blocked' ? 'failed' : 'running'
             onBump()
           }}>
           {label}

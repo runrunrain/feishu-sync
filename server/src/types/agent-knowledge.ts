@@ -681,6 +681,14 @@ export interface LeaderRunCheckpointState {
  * Leader 运行进度 DTO（侧栏/诊断端点）。无可靠来源的字段如实为 null，
  * 不虚构百分比/累计用量/排队原因。
  */
+export type LeaderTaskFailureCategory = 'rate-limit' | 'authentication' | 'network' | 'other';
+
+export interface LeaderTaskFailureDiagnostic {
+  category: LeaderTaskFailureCategory;
+  model?: string;
+  summary?: string;
+}
+
 export interface LeaderRunProgressDto {
   buildId: string;
   orchestrationMode: 'pi-amagi';
@@ -701,6 +709,7 @@ export interface LeaderRunProgressDto {
     status: LeaderActorRecord['status'];
     execState: string | null;
     rateLimitedModel?: string;
+    failureDiagnostic?: LeaderTaskFailureDiagnostic;
     lastEventAt: string;
     /** F09：登记时 epoch/generation（历史任务 ≠ 当前 runtimeEpoch，前端不得计入当前并发）。 */
     runtimeEpoch: number | null;

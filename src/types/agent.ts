@@ -529,6 +529,12 @@ export interface KbBuildOrchestrationDto {
 // 用量/排队原因细分/成果计数未随端点提供：前端如实标未知，不虚构。
 // ---------------------------------------------------------------------------
 
+export interface KbLeaderTaskFailureDiagnostic {
+  category: 'rate-limit' | 'authentication' | 'network' | 'other';
+  model?: string;
+  summary?: string;
+}
+
 /** 监督视角任务行（ActorBinding 监督快照；写入授权登记在工具服务侧）。 */
 export interface KbLeaderRunTaskDto {
   /** amagi nativeTaskId（应用从创建事件登记的任务身份）。 */
@@ -542,6 +548,7 @@ export interface KbLeaderRunTaskDto {
   /** amagi 执行三轴状态（queued/running/done/failed/cancelled…；未知值原样展示）。 */
   execState: string | null;
   rateLimitedModel?: string;
+  failureDiagnostic?: KbLeaderTaskFailureDiagnostic;
   lastEventAt: string;
   /** 历史DTO可能缺省；已知时用于区分历史任务与当前运行。 */
   runtimeEpoch?: number | null;
