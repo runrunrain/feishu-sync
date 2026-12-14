@@ -11,7 +11,7 @@
 ## 读取方法
 
 - **定向复审**：先 `draft_read(path, lineStart=1, lineEnd=1, includeBaselineDiff=true)` 取相对当前已发布正式版的变更摘要（增删行数、增删标题、有界 diff），再用 `lineStart`/`lineEnd` 聚焦读取变更段落、原 `blocking` 问题位置及受影响声明，不重读全篇。首轮或范围不明时按 `offset`/`limit` 分页通读（按 `next_offset`/`nextCursor` 续读）。
-- 先完成正文与来源的事实、数值、条件、遗漏和术语核对，记录**发现的差异**；不在推理中逐行重建全文或枚举所有证据声明。应用发布门会校验声明结构与引用有效性；只有正文对照发现具体对象、归属或证据疑点时才用 `includeDeclarations=true`（或直接给 `declarationClaimKey`/`declarationObjectKey`，自动开启声明读取）定位核实。大型声明先返回 `summaryOnly` 索引，按键逐对象/逐断言取详情；声明不随正文分页，不读 Pi 截断输出保存的临时文件，不以 `kb_read_batch` 的 `limit=1` 重复获取整篇声明。
+- 先完成正文与来源的事实、数值、条件、遗漏和术语核对（注意源表正式字段名是否被换写成自造伪字段、源稿写作或配图制作要求是否误转成业务规则、复合字段消费者是否拆清、可选参数与枚举是否写明正向用途与行为效果、有无跨层或同篇未解释前向引用，以及定向修订段与同篇导语、表前总括句、示例和上游澄清后的下游关联篇是否出现新旧口径脱节），记录**发现的差异**；不在推理中逐行重建全文或枚举所有证据声明。应用发布门会校验声明结构与引用有效性；只有正文对照发现具体对象、归属或证据疑点时才用 `includeDeclarations=true`（或直接给 `declarationClaimKey`/`declarationObjectKey`，自动开启声明读取）定位核实。大型声明先返回 `summaryOnly` 索引，按键逐对象/逐断言取详情；声明不随正文分页，不读 Pi 截断输出保存的临时文件，不以 `kb_read_batch` 的 `limit=1` 重复获取整篇声明。
 - 全称断言（「全部记录」「所有列」「无缺号」）：用 `declarationClaimKey=<对应 claimKey>` 只读该断言的对象与证据，复核 selector 行列范围是否覆盖正文所说的完整范围；首尾与中间抽样不支持全称结论。事实在源中为真不能代替可追溯的完整证据范围；上一轮曾放行也以当前声明为准。工具输出被截断或 selector 未成功读到时不得提交 `pass`；改用筛选读取，仍不可得时把未核范围写进 `uncheckedScope`。
 - 图片与白板：`<image_description>`/`<whiteboard_text>` 是派生展示段，不能用其输出行号修 `text_span`。图片描述及白板原始节点文字支撑的事实应有图片资源上的 `media_region` 证据（`nature=machine_description`）；白板旁路文字不能证明图形布局。仅有正文 `text_span` 时指出应改为图片资源证据。
 - CSV：先 `raw_csv_find` 批量定位断言短语取得准确 selector/回执，再用 `raw_csv_cells` 核对原 selector 选中的单元格。引号内换行属于同一逻辑 record，不靠目测前导逗号判断列位，不把物理行号当 record。

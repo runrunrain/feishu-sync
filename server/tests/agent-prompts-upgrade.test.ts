@@ -82,7 +82,35 @@ describe('策划文档约束与文风提示词升级契约', () => {
     expect(style).toContain('两阶段结算');
     expect(style).toContain('二维坐标');
     expect(style).toContain('HTML 注释');
+    expect(style).toContain('step');
+    expect(style).toContain('中文业务名');
+    expect(style).toContain('EState::Standby');
+    expect(style).toContain('伪字段');
+    expect(style).toContain('对仗新词');
+    expect(style).toContain('表前报菜名');
+    expect(style).toContain('2 列 `规则项 | 规则` 表');
+    expect(style).toContain('不用分号 `；` 串联独立规则');
+    expect(style).toContain('局部删改后的反向对账');
+    expect(style).toContain('关联下游调度分支');
+    expect(style).toContain('留空时的默认处理规则');
+    expect(style).toContain('先正向写明');
+    expect(style).toContain('行为效果');
+    expect(style).toContain('按消费者');
+    expect(style).toContain('前向引用');
+    expect(style).toContain('优先级');
     expect(style).not.toMatch(/待定项写成[「"]问题＋建议值[」"]/);
+  });
+
+  it('standard-kb-style.md 与 standard-kb-build.md 不混入工作簿排版与分页导出指令', () => {
+    const style = fs.readFileSync(path.join(srcAgentRoot, 'prompts', 'standard-kb-style.md'), 'utf-8');
+    const build = fs.readFileSync(path.join(srcAgentRoot, 'prompts', 'standard-kb-build.md'), 'utf-8');
+    for (const content of [style, build]) {
+      expect(content).not.toContain('# 工作表：');
+      expect(content).not.toContain('<!-- structure-profile:');
+      expect(content).not.toContain('50–58');
+      expect(content).not.toContain('max_column');
+      expect(content).not.toContain('23 列');
+    }
   });
 
   it('standard-kb-review.md 保留八个检查维度名称，并补齐示例代入、表后复述/句法检查与防误伤说明', () => {
@@ -106,6 +134,17 @@ describe('策划文档约束与文风提示词升级契约', () => {
     expect(review).toContain('按语境判断');
     expect(review).toContain('不机械判错');
     expect(review).toContain('多列字段表');
+    expect(review).toContain('伪字段');
+    expect(review).toContain('EState::Standby');
+    expect(review).toContain('配图制作要求');
+    expect(review).toContain('表前长段报菜名');
+    expect(review).toContain('两列 `规则项 | 规则` 文字大表');
+    expect(review).toContain('局部修订或删减后');
+    expect(review).toContain('正向用途');
+    expect(review).toContain('行为效果');
+    expect(review).toContain('前向引用');
+    expect(review).toContain('关联下游调度分支');
+    expect(review).toContain('仍留旧');
   });
 
   it('RoleRegistry 成功加载三张角色卡，AppPluginStore 默认上下文与快照满足字节上限', () => {
