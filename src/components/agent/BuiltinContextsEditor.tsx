@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Plus, Puzzle, RefreshCw, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react';
 import { Button } from '../common/Button';
+import { confirmAction } from '../common/confirmAction';
 import { useToast } from '../common/Toast';
 import { getAgentPlugins, createAgentPlugin, updateAgentPlugin, deleteAgentPlugin, resetAgentPlugin } from '../../api/client';
 import type { AgentContextPlugin, AgentPluginsDto, AgentPluginScope } from '../../types/agent-plugin';
@@ -67,7 +68,7 @@ export function BuiltinContextsEditor() {
   };
   const mutate = async (action: 'delete' | 'reset') => {
     if (!registry || !draft) return;
-    if (!window.confirm(action === 'delete' ? '删除此自定义上下文插件？' : '恢复内置插件的默认内容和启用状态？')) return;
+    if (!(await confirmAction(action === 'delete' ? '删除此自定义上下文插件？' : '恢复内置插件的默认内容和启用状态？'))) return;
     setBusy(true); setError('');
     try {
       let result: AgentPluginsDto;

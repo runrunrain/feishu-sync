@@ -7,6 +7,8 @@ const api = vi.hoisted(() => ({ get: vi.fn(), save: vi.fn() }));
 vi.mock('../api/client', () => ({ getConfig: api.get, saveConfig: api.save, APIError: class extends Error {} }));
 import { SettingsDraftProvider, useSettingsDraft, useSettingsForm } from './settingsDraft';
 import { useConfig } from './useConfig';
+import { KnowledgeSettingsCard } from '../components/KnowledgeSettingsCard';
+import { ToastProvider } from '../components/common/Toast';
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const config = { knowledgeBaseRoot: 'old', pollIntervalMinutes: 30, watchedRoots: [],
@@ -52,6 +54,32 @@ beforeEach(() => {
   api.get.mockReset().mockResolvedValue(structuredClone(config));
   api.save.mockReset().mockResolvedValue(structuredClone(config));
   action.mockReset();
+});
+
+it('刷新已有配置时保留根目录输入焦点和刷新期间输入的文字', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(
+      <ToastProvider><SettingsDraftProvider><KnowledgeSettingsCard /></SettingsDraftProvider></ToastProvider>,
+    ));
+    const input = container.querySelector<HTMLInputElement>('input[type="text"]')!;
+    input.focus();
+    let finish!: () => void;
+    api.get.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ ...config, knowledgeBaseRoot: 'other' });
+    }));
+    await act(async () => { window.dispatchEvent(new Event('feishu-sync:config-updated')); });
+    expect(document.activeElement).toBe(input);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '输入中');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => finish());
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('输入中');
+  } finally { act(() => root.unmount()); container.remove(); }
 });
 
 it('不同子页同时修改 Agent 模型和运行时不会互相覆盖', async () => {

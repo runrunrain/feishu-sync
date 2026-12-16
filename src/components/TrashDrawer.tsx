@@ -21,6 +21,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Trash2, RotateCcw, AlertTriangle, Inbox } from 'lucide-react';
 import { Drawer } from './common/Drawer';
 import { Button } from './common/Button';
+import { confirmAction } from './common/confirmAction';
 import { useToast } from './common/Toast';
 import { appLogger } from '../utils/appLogger';
 import { listTrashedDocs, restoreTrashedDoc, purgeTrashedDoc, clearTrash, APIError } from '../api/client';
@@ -87,7 +88,7 @@ export function TrashDrawer({ open, onClose, onChanged }: TrashDrawerProps) {
   };
 
   const handlePurge = async (item: TrashedDoc) => {
-    if (!window.confirm(`永久清理「${item.title}」？该操作不可撤销。`)) return;
+    if (!(await confirmAction(`永久清理「${item.title}」？该操作不可撤销。`))) return;
     setBusy(item.obj_token);
     try {
       await purgeTrashedDoc(item.obj_token);
@@ -108,7 +109,7 @@ export function TrashDrawer({ open, onClose, onChanged }: TrashDrawerProps) {
 
   const handleClearAll = async () => {
     if (items.length === 0) return;
-    if (!window.confirm(`清空回收站中全部 ${items.length} 项？该操作不可撤销。`)) return;
+    if (!(await confirmAction(`清空回收站中全部 ${items.length} 项？该操作不可撤销。`))) return;
     setBusy('all');
     try {
       const res = await clearTrash();

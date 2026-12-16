@@ -23,7 +23,6 @@ const DURATION_BY_TYPE: Record<ToastType, number> = {
 };
 
 interface ToastContextValue {
-  toasts: ToastMessage[];
   push: (toast: Omit<ToastMessage, 'id'>) => string;
   dismiss: (id: string) => void;
 }
@@ -99,7 +98,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const value = useMemo<ToastContextValue>(() => ({ toasts, push, dismiss }), [toasts, push, dismiss]);
+  // 列表仅供 ToastViewport 渲染。让 useToast() 保持稳定，避免节点树等加载
+  // effect 在报错弹出通知后再次发起请求，形成循环并阻塞界面输入。
+  const value = useMemo<ToastContextValue>(() => ({ push, dismiss }), [push, dismiss]);
 
   return (
     <ToastContext.Provider value={value}>

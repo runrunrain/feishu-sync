@@ -45,14 +45,6 @@ export function KnowledgeSettingsCard() {
     }
   }, [currentRoot, currentPollInterval]);
 
-  const viewState: 'loading' | 'error' | 'ready' = loading
-    ? 'loading'
-    : config
-      ? 'ready'
-      : error
-        ? 'error'
-        : 'loading';
-
   const cur: Config | null = useMemo(() => {
     if (!config) return null;
     return { ...config, ...local } as Config;
@@ -103,7 +95,8 @@ export function KnowledgeSettingsCard() {
   // Render branches
   // ===========================================================================
 
-  if (viewState === 'loading') {
+  // 已有配置时后台刷新不能换成骨架屏，否则会卸载正在输入的控件并丢失焦点。
+  if (!cur && (loading || !error)) {
     return (
       <Card variant="elevated">
         <CardHeader>
@@ -127,7 +120,7 @@ export function KnowledgeSettingsCard() {
     );
   }
 
-  if (viewState === 'error' || !cur) {
+  if (!cur) {
     return (
       <Card variant="elevated">
         <CardHeader>

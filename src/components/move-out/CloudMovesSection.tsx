@@ -11,6 +11,7 @@ import { FolderOutput } from 'lucide-react';
 import { useState } from 'react';
 import { reconcileCloudMove } from '../../api/client';
 import { StatusBadge } from '../common/StatusBadge';
+import { confirmAction } from '../common/confirmAction';
 import type { CloudMoveRecord } from '../../types';
 import { cloudMoveStateBadge } from './labels';
 import { formatTime } from '../source-history/labels';
@@ -25,7 +26,7 @@ export function CloudMovesSection({ moves, onChanged }: { moves: CloudMoveRecord
   const [message, setMessage] = useState<string | null>(null);
   const reconcile = async (move: CloudMoveRecord, manual?: 'moved' | 'not_moved') => {
     if (busy) return;
-    if (manual && !window.confirm(`请先到飞书确认移出任务已结束，且文档${manual === 'moved' ? '已移出' : '仍在原知识库'}。若任务仍在执行，解除保护可能造成后续操作冲突。确认核对结果吗？`)) return;
+    if (manual && !(await confirmAction(`请先到飞书确认移出任务已结束，且文档${manual === 'moved' ? '已移出' : '仍在原知识库'}。若任务仍在执行，解除保护可能造成后续操作冲突。确认核对结果吗？`))) return;
     setBusy(move.id);
     setMessage(null);
     try {

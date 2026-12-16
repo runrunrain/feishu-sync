@@ -27,6 +27,7 @@ import {
 import { Card, CardHeader, CardBody } from './common/Card';
 import { StatusBadge } from './common/StatusBadge';
 import { Button } from './common/Button';
+import { confirmAction } from './common/confirmAction';
 import { useAuthStatus } from '../hooks/useAuthStatus';
 import { useLarkCliSetup } from '../hooks/useLarkCliSetup';
 
@@ -83,8 +84,8 @@ export function AuthSettingsCard() {
     void setup.install();
   };
 
-  const handleUpdate = () => {
-    if (window.confirm('确认更新 lark-cli 到最新版本？更新期间同步将短暂不可用。')) {
+  const handleUpdate = async () => {
+    if (await confirmAction('确认更新 lark-cli 到最新版本？更新期间同步将短暂不可用。')) {
       setInstallAction('更新');
       void setup.install();
     }

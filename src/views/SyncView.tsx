@@ -26,6 +26,7 @@ import { KnowledgeRootGuideModal } from '../components/KnowledgeRootGuideModal';
 import { useConfig, CONFIG_UPDATED_EVENT } from '../hooks/useConfig';
 import { useSync } from '../hooks/useSync';
 import { useToast } from '../components/common/Toast';
+import { confirmAction } from '../components/common/confirmAction';
 import { appLogger } from '../utils/appLogger';
 import { isUsableWikiUrl, pickFirstValidWikiUrl } from '../utils/wikiUrl';
 import { summarizeSyncResult } from '../utils/syncResultSummary';
@@ -125,7 +126,7 @@ export function SyncView({ active = true, onJumpToSettings }: SyncViewProps) {
 
     if (!(await ensureKnowledgeRoot(() => { void handleStart(); }))) return;
 
-    const confirmed = typeof window === 'undefined' || window.confirm(
+    const confirmed = await confirmAction(
       `将把 ${selectedDocs.length} 项已选文档写入本地知识库。\n\n` +
       '已有映射的文件会原子替换；同名但未映射的本地文件不会被覆盖。' +
       (contentAdaptationEnabled
@@ -193,7 +194,7 @@ export function SyncView({ active = true, onJumpToSettings }: SyncViewProps) {
 
     if (!(await ensureKnowledgeRoot(() => { void handleRepairParentChains(failed); }))) return;
 
-    const confirmed = typeof window === 'undefined' || window.confirm(
+    const confirmed = await confirmAction(
       `将完整遍历 ${targets.length} 项所在的飞书知识库根目录，补齐父链后自动同步可安全写入的文档。\n\n` +
       '检测和重试均会串行、低速执行；无权限、已删除和不支持的对象不会被绕过。是否继续？',
     );
@@ -288,7 +289,7 @@ export function SyncView({ active = true, onJumpToSettings }: SyncViewProps) {
 
     if (!(await ensureKnowledgeRoot(() => { void handleAdoptExistingFiles(failed); }))) return;
 
-    const confirmed = typeof window === 'undefined' || window.confirm(
+    const confirmed = await confirmAction(
       `将认领并同步 ${failed.length} 项本地旧文件。\n\n` +
       '系统仅会在文件位于规范路径且 Markdown 一级标题与飞书标题完全一致时覆盖；其他文件会保持不变。是否继续？',
     );
@@ -413,7 +414,7 @@ export function SyncView({ active = true, onJumpToSettings }: SyncViewProps) {
     if (objTokens.length === 0 || deletedProcessing) return;
     const label = action === 'trash' ? '移入回收站' : '永久清理';
     if (action === 'purge') {
-      const confirmed = typeof window === 'undefined' || window.confirm(
+      const confirmed = await confirmAction(
         `永久清理 ${objTokens.length} 项已删除文档？\n\n本地 .md 文件与映射记录将被彻底删除，该操作不可恢复。`,
       );
       if (!confirmed) return;

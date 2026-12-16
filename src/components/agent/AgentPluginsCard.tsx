@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Puzzle, Plus, RefreshCw } from 'lucide-react';
 import { Button } from '../common/Button';
+import { confirmAction } from '../common/confirmAction';
 import { BuiltinContextsEditor } from './BuiltinContextsEditor';
 import { listPiPlugins, managePiPlugin } from '../../api/client';
 import type { PiPluginsDto } from '../../types/pi-plugin';
@@ -52,7 +53,7 @@ export function AgentPluginsCard() {
       acceptPending(next);
       return;
     }
-    if (action === 'remove' && !window.confirm('从本应用移除此Pi插件？本地源文件不由应用删除。')) return;
+    if (action === 'remove' && !(await confirmAction('从本应用移除此Pi插件？本地源文件不由应用删除。'))) return;
     setBusy(true); setError('');
     try {
       const next = await managePiPlugin(action, data.revision, action === 'install' ? { source }
