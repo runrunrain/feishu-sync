@@ -50,6 +50,7 @@ export interface DocumentIR {
   attachments: DocumentAttachmentRef[];
   sheets: DocumentSheetRef[];
   /** Native source; Markdown and CSV are only retrieval derivatives. */
+  presentation?: { relativePath: string; mode: import('./pptx-source.js').PptxAcquisition };
   workbook?: { relativePath: string; metadataRelativePath?: string; mode?: 'native' | 'read-reconstruction' };
   sheetFallback?: boolean;
   previousWorkbook?: string;
@@ -77,6 +78,9 @@ export function renderDocumentMarkdown(ir: DocumentIR, options?: {
     ir.wikiNodeToken ? `  wiki_node_token: "${ir.wikiNodeToken}"` : null,
     ir.spaceId ? `  space_id: "${ir.spaceId}"` : null,
     `  obj_type: "${ir.objType}"`,
+    ir.presentation ? '  source_format: "pptx"' : null,
+    ir.presentation ? `  source_presentation: ${JSON.stringify(ir.presentation.relativePath)}` : null,
+    ir.presentation ? `  source_acquisition: ${JSON.stringify(ir.presentation.mode)}` : null,
     ir.workbook ? '  source_format: "xlsx"' : null,
     ir.workbook ? `  source_workbook: ${JSON.stringify(ir.workbook.relativePath)}` : null,
     ir.workbook?.mode ? `  source_acquisition: ${JSON.stringify(ir.workbook.mode)}` : null,

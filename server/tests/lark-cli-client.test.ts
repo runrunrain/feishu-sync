@@ -532,6 +532,34 @@ describe('LarkCliClient.listBaseRecords — ndjson artifact 通道（v0.3.34 真
     expect(fs.existsSync(directory)).toBe(false);
   });
 
+  it('requests previews as user inside the staging directory and rejects mismatched artifacts', async () => {
+    const client = createClient();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drive-preview-'));
+    const target = path.join(dir, 'preview.pdf');
+    let size = 3;
+    (client as any).execute = async (args: string[], api: string, options?: { cwd: string }) => {
+      expect(args.slice(0, 4)).toEqual(['drive', '+preview', '--file-token', 'deck']);
+      expect(args[args.indexOf('--as') + 1]).toBe('user');
+      expect(api).toBe('drive');
+      if (args.includes('--list-only')) return { data: { file_token: 'deck', candidates: [
+        { type: 'PDF', status: 'READY', downloadable: true }, { type: 'html', downloadable: 'false' },
+      ] } };
+      expect(args[args.indexOf('--type') + 1]).toBe('pdf');
+      expect(args[args.indexOf('--output') + 1]).toBe('preview.pdf');
+      expect(options?.cwd).toBe(dir);
+      fs.writeFileSync(target, 'abc');
+      return { data: { file_token: 'deck', selected_type: 'pdf', status: 'READY', output_path: 'preview.pdf', size_bytes: size } };
+    };
+    try {
+      expect(await client.listDrivePreviews('deck')).toEqual([
+        { type: 'pdf', status: 'READY', downloadable: true }, { type: 'html', status: '', downloadable: false },
+      ]);
+      await client.downloadDrivePreview('deck', 'pdf', target);
+      size++;
+      await expect(client.downloadDrivePreview('deck', 'pdf', target)).rejects.toThrow('大小与请求不符');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('converts ndjson rows to {record_id, fields} and hoists manifest has_more', async () => {
     const client = createClient();
     let writtenFile = '';

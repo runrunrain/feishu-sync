@@ -71,6 +71,7 @@ import type {
   LarkCliDocumentMetaRequest,
 } from './lark-cli-client.js';
 import type { LocalMapStore } from './local-map-store.js';
+import { presentationRepair } from './presentation-repair.js';
 import { detectMediaGaps, type MediaGapApiScope } from './media-gap.js';
 import { isMediaGapReason } from '../types/index.js';
 import type {
@@ -572,7 +573,8 @@ export class ChangeDetector {
         continue;
       }
 
-      if (updatedRecord.syncState === 'pending_modified') {
+      if (updatedRecord.syncState === 'pending_modified'
+        || (updatedRecord.syncState === 'synced' && presentationRepair(this.knowledgeBaseRoot, updatedRecord))) {
         changedDocuments.push(
           this.toChangedDocument(observation, updatedRecord, 'modified', null),
         );
@@ -1515,7 +1517,8 @@ export class ChangeDetector {
               parentChains.get(observation.wikiNodeToken) ?? null,
             ),
           );
-        } else if (record.syncState === 'pending_modified') {
+        } else if (record.syncState === 'pending_modified'
+          || (record.syncState === 'synced' && presentationRepair(this.knowledgeBaseRoot, record))) {
           changedDocuments.push(
             this.toChangedDocument(
               observation,
@@ -1625,6 +1628,7 @@ export class ChangeDetector {
       hasChild: observation.hasChild,
       observedObjEditTime: observation.observedObjEditTime,
       syncState: record.syncState,
+      ...(changeType === 'modified' ? presentationRepair(this.knowledgeBaseRoot, record) : undefined),
       // pending_reason 持久标记（media-gap 落库后由轮询 Pass 1 重建）：
       // 轮询刷新的变更列表必须保留分组身份，不能退化为普通 modified。
       mediaGapReason: isMediaGapReason(record.pendingReason)

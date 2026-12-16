@@ -630,6 +630,12 @@ export async function flushSyncSnapshot(): Promise<void> {
   emitDiffChanged('sync-batch-completed');
 }
 
+export async function refreshPptx(objToken: string): Promise<SyncResult> {
+  const result = await request<SyncResult>('/api/sync/refresh-pptx', { method: 'POST', body: JSON.stringify({ objToken }) });
+  emitDiffChanged('pptx-refresh');
+  return result;
+}
+
 export async function refreshSheet(objToken: string): Promise<SyncResult> {
   const result = await request<SyncResult>('/api/sync/refresh-sheet', { method: 'POST', body: JSON.stringify({ objToken }) });
   emitDiffChanged('sheet-refresh');

@@ -30,7 +30,7 @@ import { detectChanges, detectChangesAll, getStoredMappingDiff } from '../api/cl
 import type { ChangedDocument, DiffReport, SheetSub } from '../types';
 import { isUsableWikiUrl } from '../utils/wikiUrl';
 
-type Tab = 'all' | 'added' | 'modified' | 'mediaGap' | 'xlsxMissing' | 'deleted';
+type Tab = 'all' | 'added' | 'modified' | 'mediaGap' | 'xlsxMissing' | 'pptxMissing' | 'deleted';
 
 const TAB_LABEL: Record<Tab, string> = {
   all: '全部',
@@ -38,6 +38,7 @@ const TAB_LABEL: Record<Tab, string> = {
   modified: '已修改',
   mediaGap: '图片缺失待修复',
   xlsxMissing: 'Excel 待修复',
+  pptxMissing: 'PPTX 待修复',
   deleted: '已删除',
 };
 
@@ -164,14 +165,18 @@ export function groupDiffChanges(diff: DiffReport | null) {
       modified: [],
       mediaGap: [],
       xlsxMissing: [],
+      pptxMissing: [],
       deleted: [] as ChangedDocument[],
     };
   }
   const modifiedList: ChangedDocument[] = [];
   const mediaGapList: ChangedDocument[] = [];
+  const pptxMissingList: ChangedDocument[] = [];
   const xlsxMissingList: ChangedDocument[] = [];
   for (const doc of diff.modified) {
-    if (doc.xlsxMissing) {
+    if (doc.pptxMissing || doc.pptxUpgrade) {
+      pptxMissingList.push(doc);
+    } else if (doc.xlsxMissing) {
       xlsxMissingList.push(doc);
     } else if (doc.mediaGapReason) {
       mediaGapList.push(doc);
@@ -184,6 +189,7 @@ export function groupDiffChanges(diff: DiffReport | null) {
     modified: modifiedList,
     mediaGap: mediaGapList,
     xlsxMissing: xlsxMissingList,
+    pptxMissing: pptxMissingList,
     deleted: diff.deleted,
   };
 }
@@ -195,9 +201,11 @@ export function computeSelectableDocs(
     modified: ChangedDocument[];
     mediaGap: ChangedDocument[];
     xlsxMissing?: ChangedDocument[];
+    pptxMissing?: ChangedDocument[];
     deleted: ChangedDocument[];
   },
 ): ChangedDocument[] {
+  if (tab === 'pptxMissing') return grouped.pptxMissing ?? [];
   if (tab === 'xlsxMissing') return grouped.xlsxMissing ?? [];
   if (tab === 'mediaGap') {
     return grouped.mediaGap;
@@ -373,7 +381,7 @@ export function ChangeListPanel({
 
   const visibleChanges = useMemo(() => {
     if (tab === 'all') {
-      return [...grouped.added, ...grouped.modified, ...grouped.mediaGap, ...grouped.xlsxMissing, ...grouped.deleted];
+      return [...grouped.added, ...grouped.modified, ...grouped.mediaGap, ...grouped.xlsxMissing, ...grouped.pptxMissing, ...grouped.deleted];
     }
     return grouped[tab];
   }, [tab, grouped]);
@@ -502,6 +510,7 @@ export function ChangeListPanel({
     grouped.modified.length +
     grouped.mediaGap.length +
     grouped.xlsxMissing.length +
+    grouped.pptxMissing.length +
     grouped.deleted.length;
 
   if (totalChanges === 0) {
@@ -583,7 +592,8 @@ export function ChangeListPanel({
       <div className="shrink-0 px-4 py-2.5 sm:px-5 border-b border-line bg-paper/40 space-y-2.5">
         {/* Tabs 过滤 */}
         <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-thin">
-          {(['all', 'added', 'modified', 'mediaGap', 'xlsxMissing', 'deleted'] as Tab[]).map((t) => {
+          {(['all', 'added', 'modified', 'mediaGap', 'xlsxMissing', 'pptxMissing', 'deleted'] as Tab[]).map((t) => {
+            if (t === 'pptxMissing' && !grouped.pptxMissing.length && tab !== t) return null;
             const count = t === 'all' ? totalChanges : grouped[t].length;
             const isActive = tab === t;
             return (
@@ -597,7 +607,9 @@ export function ChangeListPanel({
                     : 'bg-paper text-ink-soft border-line hover:bg-paper-2'
                 }`}
               >
-                <span>{TAB_LABEL[t]}</span>
+                <span>{t === 'pptxMissing' && grouped.pptxMissing.some((item) => item.pptxUpgrade)
+                  ? (grouped.pptxMissing.some((item) => item.pptxMissing) ? 'PPTX 升级与修复' : 'PPTX 待升级')
+                  : TAB_LABEL[t]}</span>
                 <span
                   className={`text-[11px] px-1.5 py-0.2 rounded-full font-mono ${
                     isActive ? 'bg-seal/15 text-seal' : 'bg-paper-2 text-ink-faint'

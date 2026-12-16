@@ -16,6 +16,19 @@ function makeDoc(overrides: Partial<ChangedDocument>): ChangedDocument {
 }
 
 describe('ChangeListPanel logic & contracts', () => {
+  it('offers legacy online slides only through explicit PPTX upgrade selection', () => {
+    const legacy = makeDoc({ objType: 'slides', syncState: 'synced', pptxUpgrade: true });
+    const grouped = groupDiffChanges({ added: [], modified: [legacy], deleted: [], unchanged: 0, totalCloud: 1, totalLocal: 1, checkedAt: '' });
+    expect(computeSelectableDocs('all', grouped)).toEqual([]);
+    expect(computeSelectableDocs('pptxMissing', grouped)).toEqual([legacy]);
+  });
+  it('keeps PPTX repairs separate from ordinary changes and supports explicit selection', () => {
+    const repair = makeDoc({ objType: 'pptx', pptxMissing: true });
+    const grouped = groupDiffChanges({ added: [], modified: [repair], deleted: [], unchanged: 0, totalCloud: 1, totalLocal: 1, checkedAt: '' });
+    expect(grouped.modified).toEqual([]);
+    expect(computeSelectableDocs('pptxMissing', grouped)).toEqual([repair]);
+    expect(computeSelectableDocs('all', grouped)).toEqual([]);
+  });
   it('classifies missing XLSX separately and allows selecting the repair group', () => {
     const repair = makeDoc({ objToken: 'sheet', objType: 'sheet', xlsxMissing: true });
     const grouped = groupDiffChanges({ added: [], modified: [repair], deleted: [], unchanged: 0, totalCloud: 1, totalLocal: 1, checkedAt: '' });

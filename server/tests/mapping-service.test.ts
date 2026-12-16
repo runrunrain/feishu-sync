@@ -29,6 +29,49 @@ import {
 } from '../src/modules/mapping-service.js';
 import type { ChangedDocument, DocumentRecord } from '../src/types/index.js';
 
+it.each(['pptx', 'slides'] as const)('upgrades a legacy Markdown-only %s even when the cloud version is unchanged', (objType) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pptx-upgrade-'));
+  try {
+    const md = path.join(root, 'Deck.md');
+    const store = new MockLocalMapStore();
+    const url = 'https://example.feishu.cn/wiki/rootA';
+    const doc = makeDoc({ objToken: 'deck', objType, watchedRootUrl: url, watchedRootId: 'rootA', syncState: 'synced', localMdPath: md });
+    store.rows.set('deck', doc);
+    const svc = new MappingService(new MockChangeDetector() as any, store as any, new MockSnapshotService() as any, { getConfig: () => ({ knowledgeBaseRoot: root }) } as any);
+    fs.writeFileSync(md, '# 旧版\n\n## 幻灯片 1\n\n旧版正文');
+    expect(svc.getStoredDiff(url).modified).toMatchObject([{ objType, pptxUpgrade: true, syncState: 'synced' }]);
+    expect(fs.readFileSync(md, 'utf8')).toContain('旧版正文');
+    store.rows.set('deck', { ...doc, syncState: 'restricted' });
+    expect(svc.getStoredDiff(url).modified).toEqual([]);
+    store.rows.set('deck', doc);
+    const relative = 'attachments/presentation-' + 'a'.repeat(64) + '.pptx';
+    fs.mkdirSync(path.join(root, 'attachments'));
+    fs.writeFileSync(md, `<!--\nfeishu_sync:\n  obj_token: "deck"\n  source_presentation: "${relative}"\n  source_acquisition: "read-reconstruction"\n-->\n`);
+    fs.writeFileSync(path.join(root, relative), '');
+    expect(svc.getStoredDiff(url).modified).toMatchObject([{ pptxMissing: true }]);
+    fs.writeFileSync(path.join(root, relative), 'complete');
+    expect(svc.getStoredDiff(url).modified).toEqual([]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+it.each(['legacy', 'reconstructed'])('offers PPTX repair only for missing attachments (%s)', (mode) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pptx-repair-'));
+  try {
+    const md = path.join(root, 'Deck.md');
+    const relative = 'attachments/presentation-' + 'a'.repeat(64) + '.pptx';
+    fs.writeFileSync(md, mode === 'legacy' ? `[打开 PowerPoint 原件](${relative})`
+      : `<!--\nfeishu_sync:\n  source_presentation: "${relative}"\n  source_acquisition: "read-reconstruction"\n-->`);
+    const store = new MockLocalMapStore();
+    const url = 'https://example.feishu.cn/wiki/rootA';
+    store.rows.set('deck', makeDoc({ objToken: 'deck', objType: 'pptx', watchedRootUrl: url, watchedRootId: 'rootA', syncState: 'synced', localMdPath: md }));
+    const svc = new MappingService(new MockChangeDetector() as any, store as any, new MockSnapshotService() as any, { getConfig: () => ({ knowledgeBaseRoot: root }) } as any);
+    expect(svc.getStoredDiff(url).modified).toMatchObject([{ objToken: 'deck', pptxMissing: true }]);
+    fs.mkdirSync(path.join(root, 'attachments'));
+    fs.writeFileSync(path.join(root, relative), 'fixture');
+    expect(svc.getStoredDiff(url).modified).toEqual([]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 it('lists synced CSV-only sheets for XLSX repair until an XLSX exists', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sheet-repair-'));
   try {

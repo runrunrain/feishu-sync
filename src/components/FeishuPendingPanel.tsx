@@ -19,7 +19,12 @@ interface FeishuPendingPanelProps {
   onRecheck: (items: FeishuPendingItem[]) => void;
 }
 
+function needsPresentationRecheck(item: FeishuPendingItem): boolean {
+  return item.repairAction === 'grant_access' && /\.pptx$/i.test(item.title?.trim() ?? '');
+}
+
 function actionLabel(item: FeishuPendingItem): string {
+  if (needsPresentationRecheck(item)) return '待重新检测';
   switch (item.repairAction) {
     case 'grant_access':
       return '等待授权';
@@ -133,10 +138,16 @@ export function FeishuPendingPanel({
                 {actionLabel(item)}
               </span>
             </div>
+            {needsPresentationRecheck(item) ? (
+              <p className="mt-1 text-xs leading-5 text-ink-soft break-words">
+                上次获取 PPTX 时权限检查失败。若能打开文件，请点击“处理后重新检测”，再选择该文件同步。原件下载受限时会尝试从完整 PDF 预览重建。
+              </p>
+            ) : <>
             <p className="mt-1 text-xs leading-5 text-ink-faint break-words">原因：{item.error}</p>
             {item.suggestedResolution && (
               <p className="mt-1 text-xs leading-5 text-ink-soft break-words">处理方案：{item.suggestedResolution}</p>
             )}
+            </>}
           </article>
         ))}
         </CardBody>

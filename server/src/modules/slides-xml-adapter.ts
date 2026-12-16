@@ -20,6 +20,7 @@ export interface SlidesXmlAdaptResult {
   /** Canonical deterministic Markdown, beginning with the caller-supplied H1. */
   markdown: string;
   slideCount: number;
+  slideTexts: string[];
   /** De-duplicated `<img src>` values in first-seen order. */
   imageTokens: string[];
   /** De-duplicated `<whiteboard token>` values in first-seen order. */
@@ -93,6 +94,7 @@ export function adaptSlidesXmlToMarkdown(
   }
 
   const mediaReferences: SlidesMediaReference[] = [];
+  const slideTexts: string[] = [];
   const markdownParts: string[] = [`# ${normalizeInline(title)}`];
 
   slides.forEach((slide, index) => {
@@ -100,6 +102,7 @@ export function adaptSlidesXmlToMarkdown(
     markdownParts.push(`## 幻灯片 ${slideNumber}`);
 
     const body = extractSlideBody(slide);
+    slideTexts.push(body);
     if (body) markdownParts.push(body);
 
     mediaReferences.push(...extractMediaReferences(slide, slideNumber));
@@ -119,6 +122,7 @@ export function adaptSlidesXmlToMarkdown(
   return {
     markdown: `${markdownParts.join('\n\n').trim()}\n`,
     slideCount: slides.length,
+    slideTexts,
     imageTokens,
     whiteboardTokens,
     mediaReferences,

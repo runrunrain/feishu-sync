@@ -147,6 +147,9 @@ export interface ParsedMetadata {
   wiki_node_token?: string;
   space_id?: string;
   obj_type?: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
+  source_format?: 'xlsx' | 'pptx';
+  source_presentation?: string;
+  source_acquisition?: import('./pptx-source.js').PptxAcquisition | 'csv-fallback';
   original_link?: string;
   fetch_date?: string;
   last_synced_modify_time?: string;
@@ -809,6 +812,17 @@ export class IndexScanner {
             || val === 'pptx'
           ) {
             result.obj_type = val;
+          }
+          break;
+        case 'source_format':
+          if (val === 'pptx' || val === 'xlsx') result.source_format = val;
+          break;
+        case 'source_presentation':
+          if (/^attachments\/presentation-[a-f0-9]{64}\.pptx$/.test(val)) result.source_presentation = val;
+          break;
+        case 'source_acquisition':
+          if (val === 'native' || val === 'read-reconstruction' || val === 'preview-source' || val === 'csv-fallback') {
+            result.source_acquisition = val;
           }
           break;
         case 'original_link':

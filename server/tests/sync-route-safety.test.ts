@@ -246,7 +246,7 @@ describe('kb_build_active guard (P0.1)', () => {
     expect(fs.existsSync(knowledgeBaseRoot)).toBe(false);
   });
 
-  it('POST /api/sync/refresh-sheet 在构建活跃时 409 kb_build_active，且不触达云端读取', async () => {
+  it.each(['sheet', 'pptx'])('POST /api/sync/refresh-%s 在构建活跃时 409 kb_build_active，且不触达云端读取', async (kind) => {
     const temporaryRoot = createTempDirectory('feishu-sync-route-sheet-active-');
     const knowledgeBaseRoot = path.join(temporaryRoot, 'knowledge-base');
     let getNodeCalls = 0;
@@ -260,12 +260,12 @@ describe('kb_build_active guard (P0.1)', () => {
       },
       localMapStore: {
         getActiveKbBuild: () => activeBuild,
-        getDocumentByObjToken: () => sheetRecord,
+        getDocumentByObjToken: () => ({ ...sheetRecord, objType: kind }),
         isSyncBlocked: () => false,
       },
     });
 
-    const response = await app.fetch(new Request('http://x/api/sync/refresh-sheet', {
+    const response = await app.fetch(new Request(`http://x/api/sync/refresh-${kind}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ objToken: 'sheet-token' }),

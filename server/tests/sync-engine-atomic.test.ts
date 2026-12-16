@@ -11,6 +11,12 @@ import { SyncEngine } from '../src/modules/sync-engine.js';
 import { LocalMapStore } from '../src/modules/local-map-store.js';
 import { MappingService } from '../src/modules/mapping-service.js';
 import type { ChangedDocument } from '../src/types/index.js';
+import { ChangeDetector } from '../src/modules/change-detector.js';
+import { reconstructPptx } from '../src/modules/pptx-read-reconstruction.js';
+import { encode } from 'fast-png';
+import JSZip from 'jszip';
+import { presentationPreviewPdf } from './helpers/presentation.js';
+import { LarkCliError } from '../src/modules/lark-cli-client.js';
 import { exportTestWorkbook } from './helpers/workbook.js';
 import { Hono } from 'hono';
 import { syncRoutes } from '../src/routes/sync.js';
@@ -131,6 +137,112 @@ describe('SyncEngine atomic apply path', () => {
       expect(store.isLocalSourceDeleted(kb, 'tok-doc')).toBe(false);
     }
   });
+
+  it.each(['screenshots', 'native', 'incomplete', 'upload'])('detects and upgrades unchanged legacy presentations (%s)', async (scenario) => {
+    const { kb, store, config } = makeWorkspace();
+    const uploaded = scenario === 'upload';
+    const title = uploaded ? 'Deck.pptx' : 'Deck';
+    const md = path.join(kb, '策划 - Designer', title + '.md');
+    const url = config.watchedRoots[1].url;
+    const cloud = { obj_token: 'deck', node_token: 'node', obj_type: uploaded ? 'file' : 'slides', title,
+      obj_edit_time: 200, has_child: false, parent_node_token: 'designer' };
+    fs.mkdirSync(path.dirname(md), { recursive: true });
+    fs.writeFileSync(md, '# Deck\n\n## 幻灯片 1\n\n旧版文字');
+    store.upsertDocument({ objToken: 'deck', wikiNodeToken: 'node', objType: uploaded ? 'unknown' : 'slides', title,
+      localMdPath: md, localRelPath: '策划 - Designer/' + title + '.md', watchedRootId: 'designer', watchedRootUrl: url,
+      parentNodeToken: 'designer', status: 'synced', syncState: 'synced', observedObjEditTime: 200,
+      lastSyncedModifyTime: 'old', lastSyncedAt: '2026-01-01T00:00:00.000Z' } as any);
+    store.markDocumentSynced({ objToken: 'deck', syncedObjEditTime: 200, localMdPath: md,
+      lastSyncedModifyTime: 'old', lastSyncedAt: '2026-01-01T00:00:00.000Z' });
+    const client = {
+      async getNode() { return cloud; },
+      async fetchSlidesXml() {
+        return { data: { xml_presentation: { content: '<presentation><slide><content><p>第一页</p></content></slide><slide><content><p>第二页</p></content></slide></presentation>' } } };
+      },
+      async exportSlidesPptx(_token: string, file: string) {
+        if (scenario !== 'native') throw new LarkCliError('export restricted', 'permission', false);
+        fs.writeFileSync(file, (await reconstructPptx(presentationPreviewPdf())).bytes);
+      },
+      async checkAuthReady() { return { currentScopes: ['slides:presentation:screenshot'] }; },
+      async screenshotSlides(_token: string, { outputDir }: { outputDir: string }) {
+        fs.mkdirSync(outputDir, { recursive: true });
+        return (scenario === 'incomplete' ? [1] : [1, 2]).map((slideNumber) => {
+          const file = path.join(outputDir, slideNumber + '.png');
+          fs.writeFileSync(file, encode({ width: 2, height: 1, data: new Uint8Array(8).fill(127), channels: 4 }));
+          return { path: file, slideNumber };
+        });
+      },
+      async downloadDriveFile() { throw new LarkCliError('restricted', 'permission', false); },
+      async listDrivePreviews() { return [{ type: 'pdf', status: 'READY', downloadable: true }]; },
+      async downloadDrivePreview(_token: string, _type: string, file: string) { fs.writeFileSync(file, presentationPreviewPdf()); },
+    };
+    const detector = new ChangeDetector(client as any, store, { knowledgeBaseRoot: kb });
+    const detect = () => (detector as any).compareWithLocalRecords([cloud], { rootToken: 'designer', watchedRootUrl: url, traversalComplete: false });
+    const mapping = new MappingService(detector, store, {} as any, { getConfig: () => config } as any);
+    const changes = await detect();
+    expect(changes).toMatchObject([{ objType: uploaded ? 'pptx' : 'slides', pptxUpgrade: true, changeType: 'modified' }]);
+    expect(mapping.getStoredDiff(url).modified).toMatchObject([{ pptxUpgrade: true }]);
+    const engine = new SyncEngine({ localMapStore: store, config: { ...config, sync: {
+      slidesScreenshot: { enabled: scenario !== 'native' },
+    } }, larkCliClient: client } as any);
+    const result = await engine.syncDocuments(changes, { apply: true, confirmation: 'APPLY', enableLLM: false, fullSync: false });
+    const text = fs.readFileSync(md, 'utf8');
+    if (scenario === 'incomplete') {
+      expect(result.failedDocuments).toMatchObject([{ repairAction: 'manual_review' }]);
+      expect(text).toContain('旧版文字');
+      expect(await detect()).toMatchObject([{ pptxUpgrade: true }]);
+      return;
+    }
+    expect(result.failedDocuments).toEqual([]);
+    expect(result.syncedDocuments[0]).toMatchObject({ pptxPages: 2, pptxAcquisition: scenario === 'native' ? 'native' : 'read-reconstruction' });
+    const file = path.join(path.dirname(md), text.match(/source_presentation: "([^"]+)"/)![1]);
+    const deck = await JSZip.loadAsync(fs.readFileSync(file));
+    if (!uploaded) expect(text).toContain('第二页');
+    if (scenario === 'screenshots') expect(await deck.file('ppt/notesSlides/notesSlide2.xml')!.async('string')).toContain('第二页');
+    expect(await detect()).toEqual([]);
+    expect(mapping.getStoredDiff(url).modified).toEqual([]);
+    fs.unlinkSync(file);
+    expect(await detect()).toMatchObject([{ pptxMissing: true }]);
+  }, 15000);
+
+  it('refreshes mapped PPTX from preview and preserves the previous copy and baseline on failure', async () => {
+    const { kb, store, config } = makeWorkspace();
+    const md = path.join(kb, '策划 - Designer', 'Deck.pptx.md');
+    fs.mkdirSync(path.dirname(md), { recursive: true });
+    fs.writeFileSync(md, '# Deck\n');
+    store.upsertDocument({ objToken: 'deck', wikiNodeToken: 'node', objType: 'pptx', title: 'Deck.pptx', localMdPath: md,
+      localRelPath: '策划 - Designer/Deck.pptx.md', watchedRootId: 'designer', parentNodeToken: 'designer',
+      status: 'synced', lastSyncedModifyTime: 'old', lastSyncedAt: '2026-01-01T00:00:00.000Z' } as any);
+    let version = 200;
+    const app = new Hono();
+    app.use('*', async (c, next) => {
+      (c as any).localMapStore = store;
+      (c as any).configManager = { load: async () => config, getConfig: () => config };
+      (c as any).larkCliClient = {
+        getNode: async () => ({ obj_token: 'deck', obj_type: 'file', title: 'Deck.pptx', obj_edit_time: version, has_child: false, parent_node_token: 'designer' }),
+        async downloadDriveFile() { throw new LarkCliError('restricted', 'permission', false); },
+        async listDrivePreviews() { return [{ type: 'pdf', status: 'READY', downloadable: true }]; },
+        async downloadDrivePreview(_token: string, _type: string, file: string) {
+          fs.writeFileSync(file, version === 200 ? presentationPreviewPdf() : 'incomplete');
+        },
+      };
+      await next();
+    });
+    app.route('/', syncRoutes);
+    const refresh = async () => (await app.request('/api/sync/refresh-pptx', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ objToken: 'deck' }),
+    })).json();
+    expect(await refresh()).toMatchObject({ success: true, syncedDocuments: [{ pptxAcquisition: 'read-reconstruction', pptxPages: 2 }] });
+    const text = fs.readFileSync(md, 'utf8');
+    const file = path.join(path.dirname(md), text.match(/source_presentation: "([^"]+)"/)![1]);
+    const deck = fs.readFileSync(file);
+    version++;
+    expect(await refresh()).toMatchObject({ success: false });
+    expect(store.getDocumentByObjToken('deck')?.syncedObjEditTime).toBe(200);
+    expect(store.listFeishuPending()).toEqual([]);
+    expect(fs.readFileSync(md, 'utf8')).toBe(text);
+    expect(fs.readFileSync(file).equals(deck)).toBe(true);
+  }, 15000);
 
   it('refreshes an already mapped sheet through the single-document route', async () => {
     const { kb, store, config } = makeWorkspace();

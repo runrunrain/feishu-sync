@@ -32,7 +32,7 @@ import { CsvTableView } from './preview/CsvTableView';
 import { WorkbookView } from './preview/WorkbookView';
 import { SourceCommentsSection } from './SourceCommentsSection';
 import { DocReferenceSection } from './DocReferenceSection';
-import { getDocumentContent, refreshSheet } from '../api/client';
+import { getDocumentContent, refreshPptx, refreshSheet } from '../api/client';
 import { appLogger } from '../utils/appLogger';
 import { useToast } from './common/Toast';
 import { useConfig } from '../hooks/useConfig';
@@ -96,7 +96,7 @@ function LoadingSkeleton() {
 export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPreviewPanelProps) {
   const [content, setContent] = useState<DocumentContent | null>(null);
   const [loading, setLoading] = useState(false);
-  const [refreshingSheet, setRefreshingSheet] = useState(false);
+  const [refreshingSource, setRefreshingSource] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [formatTab, setFormatTab] = useState<FormatTab>('md');
   const [mdMode, setMdMode] = useState<MdMode>('rendered');
@@ -161,14 +161,23 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
   const TypeIcon = node ? (TYPE_ICON[node.obj_type] ?? FileType) : FileText;
   const hasMd = content?.mdContent != null;
   const csvTables = useMemo(() => content?.csvTables ?? [], [content]);
-  const handleRefreshSheet = async () => {
-    if (!objToken || refreshingSheet) return;
-    setRefreshingSheet(true);
+  const isPresentation = node?.obj_type === 'pptx' || node?.obj_type === 'slides';
+  const canRefreshSource = content && (isPresentation || (node?.obj_type === 'sheet' && (
+    content.sheetStatus?.acquisition === 'csv-fallback' || (!content.workbook && content.sheetStatus?.acquisition === 'legacy-csv')
+  )));
+  const handleRefreshSource = async () => {
+    if (!objToken || refreshingSource) return;
+    setRefreshingSource(true);
     try {
-      const result = await refreshSheet(objToken);
+      const result = await (isPresentation ? refreshPptx : refreshSheet)(objToken);
       if (!result.success || result.failedDocuments.length) throw new Error(result.failedDocuments[0]?.error ?? '重新获取未完成');
       const fallback = result.syncedDocuments.find((document) => document.sheetAcquisition === 'csv-fallback');
-      if (fallback) {
+      const presentation = result.syncedDocuments.find((document) => document.pptxAcquisition);
+      if (presentation) {
+        toast.push({ type: 'success', message: presentation.pptxAcquisition === 'read-reconstruction'
+          ? `已按预览重建 ${presentation.pptxPages} 页 PPTX，页面为图片，可提取文字已存入备注。`
+          : node?.obj_type === 'slides' ? '已导出 PPTX。' : '已获取 PPTX 原件。' });
+      } else if (fallback) {
         toast.push({ type: 'warning', message: 'CSV 后备已保存，Excel 仍待修复。', hint: fallback.sheetAcquisitionIssue });
       } else {
         toast.push({ type: 'success', message: '表格获取完成，请查看版本状态。' });
@@ -176,7 +185,7 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
       if (currentToken.current === objToken) loadContent(objToken);
     } catch (error) {
       toast.push({ type: 'error', message: error instanceof Error ? error.message : '重新获取失败，已有文件已保留' });
-    } finally { setRefreshingSheet(false); }
+    } finally { setRefreshingSource(false); }
   };
   const activeCsv = csvTables[Math.min(csvIndex, csvTables.length - 1)] ?? null;
   const fileMissing =
@@ -303,7 +312,15 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
           )}
 
           {/* 在系统文件管理器中打开本地文件 */}
-          {node.obj_type === 'sheet' && content && (content.sheetStatus?.acquisition === 'csv-fallback' || (!content.workbook && content.sheetStatus?.acquisition === 'legacy-csv')) && <button type="button" onClick={() => void handleRefreshSheet()} disabled={refreshingSheet || !node.local_path} className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-paper px-2 py-1.5 text-[11px] text-ink-soft hover:bg-paper-2 disabled:opacity-40"><RefreshCw className={`w-3 h-3 ${refreshingSheet ? 'animate-spin' : ''}`} />{refreshingSheet ? '获取中…' : '重新获取 Excel'}</button>}
+          {canRefreshSource && (
+            <button
+              type="button" onClick={() => void handleRefreshSource()} disabled={refreshingSource || !node.local_path}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-paper px-2 py-1.5 text-[11px] text-ink-soft hover:bg-paper-2 disabled:opacity-40"
+            >
+              <RefreshCw className={`w-3 h-3 ${refreshingSource ? 'animate-spin' : ''}`} />
+              {refreshingSource ? '获取中…' : isPresentation ? '重新获取 PPTX' : '重新获取 Excel'}
+            </button>
+          )}
           <button
             type="button"
             onClick={handleOpenFolder}

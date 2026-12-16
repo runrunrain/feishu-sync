@@ -125,6 +125,14 @@ export interface LarkCliExecutionOptions {
   timeoutMs?: number;
 }
 
+/** 只允许完整的文件预览，封面和 pdf_part 等局部产物不能用于重建。 */
+export type PresentationPreviewType = 'source_file' | 'pdf' | 'pdf_lin' | 'watermark_pdf';
+export interface DrivePreviewCandidate {
+  type: string;
+  status: string;
+  downloadable: boolean;
+}
+
 export interface MediaOutputTarget {
   directory: string;
   outputName: string;
@@ -1274,6 +1282,20 @@ export class LarkCliClient {
     ], 'base', { cwd: target.directory });
   }
 
+  /** 在线 Slides 仅可通过文档导出取得 PPTX，不与上传的 Drive 文件混用。 */
+  async exportSlidesPptx(presentationToken: string, outputPath: string): Promise<void> {
+    const target = resolveMediaOutputTarget(outputPath);
+    if (fs.existsSync(target.requestedPath)) throw new LarkCliError('PPTX 暂存文件已存在', 'parse', false);
+    await this.execute([
+      'drive', '+export', '--as', 'user', '--doc-type', 'slides', '--token', presentationToken,
+      '--file-extension', 'pptx', '--file-name', target.outputName, '--output-dir', '.', '--format', 'json',
+    ], 'drive', { cwd: target.directory, timeoutMs: 120_000 });
+    const stat = fs.lstatSync(target.requestedPath, { throwIfNoEntry: false });
+    if (!stat?.isFile() || !stat.size || !isPathInsideDirectory(target.directory, target.requestedPath)) {
+      throw new LarkCliError('飞书尚未返回完整的 PPTX 导出文件，请稍后重试。', 'upstream', true);
+    }
+  }
+
   /** Wiki 中上传的 PowerPoint 是 Drive 文件，不能使用在线 Slides API。 */
   async downloadDriveFile(fileToken: string, outputPath: string): Promise<void> {
     const target = resolveMediaOutputTarget(outputPath);
@@ -1283,6 +1305,39 @@ export class LarkCliClient {
     ], 'drive', { cwd: target.directory, timeoutMs: 120_000 });
     if (!fs.lstatSync(target.requestedPath).isFile() || !isPathInsideDirectory(target.directory, target.requestedPath)) {
       throw new LarkCliError('Drive 下载结果不是预期的本地文件', 'parse', false);
+    }
+  }
+
+  /** Drive 的文件导出、文件预览是两项独立操作，均交由 CLI 校验当前用户。 */
+  async listDrivePreviews(fileToken: string): Promise<DrivePreviewCandidate[]> {
+    const result = await this.execute([
+      'drive', '+preview', '--file-token', fileToken, '--list-only', '--as', 'user', '--format', 'json',
+    ], 'drive');
+    const data = result.data ?? result;
+    if ((data.file_token && data.file_token !== fileToken) || !Array.isArray(data.candidates)) {
+      throw new LarkCliError('无法核对云空间文件预览列表，请更新 lark-cli 后重试。', 'parse', false);
+    }
+    return data.candidates.map((entry: Record<string, unknown>) => ({
+      type: String(entry?.type ?? '').toLowerCase(),
+      status: String(entry?.status ?? '').toUpperCase(),
+      downloadable: entry?.downloadable === true,
+    }));
+  }
+
+  async downloadDrivePreview(fileToken: string, type: PresentationPreviewType, outputPath: string): Promise<void> {
+    const target = resolveMediaOutputTarget(outputPath);
+    const result = await this.execute([
+      'drive', '+preview', '--file-token', fileToken, '--type', type, '--as', 'user',
+      '--output', target.outputName, '--format', 'json',
+    ], 'drive', { cwd: target.directory, timeoutMs: 120_000 });
+    const data = result.data ?? result;
+    const stat = fs.lstatSync(target.requestedPath, { throwIfNoEntry: false });
+    if (data.file_token !== fileToken || data.selected_type !== type || data.status !== 'READY'
+      || !stat?.isFile() || !stat.size || !isPathInsideDirectory(target.directory, target.requestedPath)
+      || (data.size_bytes != null && Number(data.size_bytes) !== stat.size)
+      || (data.output_path && fs.realpathSync.native(path.resolve(target.directory, data.output_path))
+        !== fs.realpathSync.native(target.requestedPath))) {
+      throw new LarkCliError('云空间预览的文件、类型或大小与请求不符，未提交。', 'parse', false);
     }
   }
 

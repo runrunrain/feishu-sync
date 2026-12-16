@@ -141,6 +141,8 @@ export interface LegacyLLMConfig {
 export interface ChangedDocument {
   localDeleted?: boolean;
   xlsxMissing?: boolean;
+  pptxMissing?: boolean;
+  pptxUpgrade?: boolean;
   objToken: string;
   objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
   title: string;
@@ -186,6 +188,8 @@ export interface SyncedDocument {
   performance?: { elapsedMs: number; phasesMs: Record<string, number>; cliCalls: number; queueMs: number; throttleMs: number; executionMs: number; cacheHits: number };
   sheetAcquisition?: 'native' | 'read-reconstruction' | 'csv-fallback';
   sheetAcquisitionIssue?: string;
+  pptxAcquisition?: 'native' | 'preview-source' | 'read-reconstruction';
+  pptxPages?: number;
   objToken: string;
   title: string;
   localMdPath: string;

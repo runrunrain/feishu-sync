@@ -128,7 +128,8 @@ npx tsx scripts/sync-latest.ts --skip-index --apply  # 提交 KB 正文，仅执
 ### 同步流水线与写盘安全
 
 - **检测与同步分离**：`ChangeDetector`（`change-detector.ts`）遍历飞书知识库子树并对比 `observed_obj_edit_time`，检测**只推进 `observed` 字段**。`SyncEngine`（`sync-engine.ts`）按 `分型读取（docx / sheet / slides / bitable / pptx）→ 媒体解析与下载 → 本地引用重写 → staging 原子提交 → 推进 synced 基线` 执行。
-- **多维表格与上传的演示文稿**：`base +record-list` 每页单独设置子进程工作目录，`--output` 只传相对路径。仅云端 `file` 且标题以 `.pptx` 结尾的上传文件归为 `pptx`，原件和逐页正文一并提交，索引重建保留该类型。文件下载权限由用户单独申请，不加入基础同步必需集。
+- **多维表格与上传的演示文稿**：`base +record-list` 每页单独设置子进程工作目录，`--output` 只传相对路径。仅云端 `file` 且标题以 `.pptx` 结尾的上传文件归为 `pptx`，优先下载原件，受限时仅使用当前用户获准读取的源文件预览或完整 PDF 预览。重建的 PPTX 每页保留图片，文字写入备注和逐页正文。头部 `source_presentation` 标记附件，`source_acquisition` 区分原件与重建。附件和正文一并提交，索引重建保留该类型。文件下载权限由用户单独申请，不加入基础同步必需集。
+- **存量演示文稿**　`presentationRepair` 供实时检测和缓存差异共用。仅正文的 `slides`、`pptx` 投影为 `pptxUpgrade`，受管附件缺损投影为 `pptxMissing`。不改云端时间，不覆盖有效原件。在线幻灯片保留 `obj_type: "slides"`，优先使用 `drive +export` 导出 PPTX，受限时只使用用户开启并授权的完整截图重建。
 - **不可破基线契约**：只有 staging 原子提交成功后，才推进 `synced_obj_edit_time` 并置为 `synced`。任一资源缺失、媒体下载失败或提交异常均不推进基线。
 - **写盘默认 dry-run**：`SyncOptions.apply` 默认 `false`；落盘须同时传入 `apply: true` 与 `confirmation: 'APPLY'`。`move`、`delete`、路径冲突、父链不完整、未知类型、无权限以及未写回的本地源编辑，一律保留为带 `reasonCode` 的 blocker，绝不自动覆盖。
 - **原子提交顺序不可重排**：`atomic-commit.ts` 严格执行 `库外 staging → 校验 → rename → DB 事务`；文件落盘后 DB 失败时从 rollback 快照恢复（用 `SyncEngineTestHooks` 验证），`assertInsideRoot` 拒绝路径逃逸。

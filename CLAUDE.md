@@ -77,7 +77,8 @@ npx tsx scripts/sync-latest.ts --skip-index --apply  # 提交 KB 正文，仅 cr
 
 ### 同步引擎、安全写盘与双身份归档
 
-- 多维表格记录和附件导出使用子进程工作目录内的相对路径。上传的 `file` 且标题以 `.pptx` 结尾时，按 `pptx` 保存文件头与索引，Drive 元数据仍查 `file`。原件和逐页 Markdown 一并提交。用户在「飞书认证」显式申请文件下载权限后，必须核验 `drive:file:download`，普通认证不新增该权限。
+- 多维表格记录和附件导出使用子进程工作目录内的相对路径。上传的 `file` 且标题以 `.pptx` 结尾时，按 `pptx` 保存文件头与索引，Drive 元数据仍查 `file`。原件、获准读取的源文件预览或完整 PDF 逐页重建的 PPTX 和 Markdown 一并提交。头部记录 `source_presentation` 与 `source_acquisition`，缺件可通过 `POST /api/sync/refresh-pptx` 重取。文件下载受限不等同于 Wiki 节点无权限。
+- 原有 `slides` 与 `pptx` 仅有正文时，实时检测及缓存差异均投影 `pptxUpgrade`，缺件用 `pptxMissing`。在线幻灯片通过 `drive +export` 或已授权的完整截图生成附件，保留 XML 正文和 `slides` 类型。页数或版本不匹配时禁止提交。用户在「飞书认证」显式申请文件下载权限后，必须核验 `drive:file:download`，普通认证不新增该权限。
 
 - **检测/同步解耦**：`ChangeDetector` 只推进 `observed_obj_edit_time`；`SyncEngine` 只有在 `库外 staging → 校验 → rename → DB 事务` 全部成功后才推进 `synced_obj_edit_time` 并置 `synced`。任何资源缺失、下载失败或提交异常均不推进基线。
 - **dry-run 默认**：`SyncOptions.apply` 默认 `false`，写盘须同时传入 `apply: true` 与 `confirmation: 'APPLY'`。`move`、`delete`、路径冲突、父链不完整、未知类型、无权限与未写回源编辑一律生成带 `reasonCode` 的 blocker，不自动覆盖。文件落盘后 DB 失败须经 `atomic-commit.ts` 快照回滚并用 `SyncEngineTestHooks` 验证。

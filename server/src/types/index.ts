@@ -465,6 +465,8 @@ export interface WatchedRoot {
 export interface ChangedDocument {
   localDeleted?: boolean;
   xlsxMissing?: boolean;
+  pptxMissing?: boolean;
+  pptxUpgrade?: boolean;
   objToken: string;
   objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
   title: string;
@@ -523,6 +525,8 @@ export interface SyncedDocument {
   sheetAcquisition?: 'native' | 'read-reconstruction' | 'csv-fallback';
   /** Excel acquisition failed, while a version-checked CSV fallback was saved. */
   sheetAcquisitionIssue?: string;
+  pptxAcquisition?: 'native' | 'preview-source' | 'read-reconstruction';
+  pptxPages?: number;
   objToken: string;
   title: string;
   localMdPath: string;

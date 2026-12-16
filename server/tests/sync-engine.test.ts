@@ -30,6 +30,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import JSZip from 'jszip';
+import { presentationPreviewPdf } from './helpers/presentation.js';
 import { LarkCliError } from '../src/modules/lark-cli-client.js';
 import { SyncEngine } from '../src/modules/sync-engine.js';
 import { IndexScanner } from '../src/modules/index-scanner.js';
@@ -883,7 +884,61 @@ describe('SyncEngine — bitable pipeline', () => {
 });
 
 describe('SyncEngine uploaded PPTX', () => {
-  it.each(['valid', 'corrupt', 'denied', 'missing-scope', 'missing-slide'])('commits original + ordered text only on success (%s)', async (mode) => {
+  it.each(['pdf', 'partial', 'processing', 'denied', 'changed', 'invalid', 'auth'])('handles preview fallback (%s)', async (scenario) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-preview-'));
+    const kb = path.join(root, 'kb');
+    const md = path.join(kb, 'Deck.pptx.md');
+    const store = new BitablePipelineStore();
+    const downloads: string[] = [];
+    let lists = 0;
+    const engine = new SyncEngine({
+      localMapStore: store,
+      config: { knowledgeBaseRoot: kb, operationManifestDir: path.join(root, 'ops'), watchedRoots: [], watchedRootUrls: [] },
+      larkCliClient: {
+        async downloadDriveFile() { throw new LarkCliError('failed', scenario === 'auth' ? 'auth' : 'permission', false); },
+        async listDrivePreviews() {
+          lists++;
+          if (scenario === 'denied') throw new LarkCliError('preview denied', 'permission', false);
+          const partial = { type: 'pdf_part', status: 'READY', downloadable: true };
+          if (scenario === 'partial') return [partial, { type: 'pdf', status: 'READY', downloadable: false }];
+          return [partial, { type: 'pdf', status: scenario === 'processing' ? 'PROCESSING' : 'READY', downloadable: true }];
+        },
+        async downloadDrivePreview(_token: string, type: string, file: string) {
+          downloads.push(type);
+          fs.writeFileSync(file, scenario === 'invalid' ? '<html>error</html>' : presentationPreviewPdf());
+        },
+        async getNode() { return { obj_token: 'upload', obj_type: 'file', obj_edit_time: scenario === 'changed' ? 101 : 100 }; },
+      },
+    } as any);
+    try {
+      const result = await engine.syncDocuments([{
+        objToken: 'upload', wikiNodeToken: 'wiki', objType: 'pptx', title: 'Deck.pptx', changeType: 'added',
+        cloudModifiedTime: '2026-10-08T10:00:00.000Z', localSyncedTime: null, localMdPath: md, observedObjEditTime: 100,
+      }], { apply: true, confirmation: 'APPLY', enableLLM: false, fullSync: false });
+      expect(lists).toBe(scenario === 'auth' ? 0 : 1);
+      expect(downloads).toEqual(['pdf', 'changed', 'invalid'].includes(scenario) ? ['pdf'] : []);
+      if (scenario !== 'pdf') {
+        expect(result.failedDocuments).toHaveLength(1);
+        expect(result.failedDocuments[0].repairAction).not.toBe('grant_access');
+        if (scenario === 'processing' || scenario === 'changed') expect(result.failedDocuments[0].retryable).toBe(true);
+        expect(fs.existsSync(md)).toBe(false);
+        expect(store.markSyncedCalls).toHaveLength(0);
+        return;
+      }
+      expect(result.failedDocuments).toEqual([]);
+      expect(result.syncedDocuments[0]).toMatchObject({ pptxAcquisition: 'read-reconstruction', pptxPages: 2 });
+      const text = fs.readFileSync(md, 'utf8');
+      expect(text).toMatch(/第 1 页\s+First page\s+## 第 2 页\s+Second page/);
+      const meta = scanner.parseMetadata(text)!;
+      expect(meta).toMatchObject({ obj_type: 'pptx', source_format: 'pptx', source_acquisition: 'read-reconstruction' });
+      const deck = await JSZip.loadAsync(fs.readFileSync(path.join(kb, meta.source_presentation!)));
+      expect(deck.file(/^ppt\/media\/.*\.png$/)).toHaveLength(2);
+      expect(await deck.file('ppt/notesSlides/notesSlide2.xml')!.async('string')).toContain('Second page');
+      expect(store.markSyncedCalls).toHaveLength(1);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }, 15000);
+
+  it.each(['valid', 'source', 'corrupt', 'denied', 'missing-scope', 'missing-slide'])('commits original + ordered text only on success (%s)', async (mode) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-pptx-'));
     const kb = path.join(root, 'kb');
     const md = path.join(kb, '演示.pptx.md');
@@ -900,9 +955,17 @@ describe('SyncEngine uploaded PPTX', () => {
       config: { knowledgeBaseRoot: kb, operationManifestDir: path.join(root, 'ops'), watchedRoots: [], watchedRootUrls: [] },
       larkCliClient: {
         async downloadDriveFile(_token: string, file: string) {
-          if (mode === 'denied') throw new LarkCliError('denied', 'permission', false);
+          if (mode === 'denied' || mode === 'source') throw new LarkCliError('denied', 'permission', false);
           if (mode === 'missing-scope') throw new LarkCliError('missing_scope', 'missing_scope', false);
           fs.writeFileSync(file, mode === 'corrupt' ? 'not a powerpoint' : bytes);
+        },
+        async listDrivePreviews() {
+          if (mode !== 'source') throw new LarkCliError('denied', 'permission', false);
+          return [{ type: 'source_file', status: 'READY', downloadable: true }];
+        },
+        async downloadDrivePreview(_token: string, type: string, file: string) {
+          expect(type).toBe('source_file');
+          fs.writeFileSync(file, bytes);
         },
       },
     } as any);
@@ -911,7 +974,7 @@ describe('SyncEngine uploaded PPTX', () => {
         objToken: 'upload', objType: 'pptx', title: '演示.pptx', changeType: 'added',
         cloudModifiedTime: '2026-10-08T10:00:00.000Z', localSyncedTime: null, localMdPath: md, observedObjEditTime: 100,
       }], { apply: true, confirmation: 'APPLY', enableLLM: true, fullSync: false });
-      if (mode !== 'valid') {
+      if (mode !== 'valid' && mode !== 'source') {
         expect(result.success).toBe(false);
         expect(result.failedDocuments[0].error).toContain(mode === 'denied' ? '无权限' : 'PPTX');
         if (mode === 'missing-scope') expect(result.failedDocuments[0].error).toContain('授权云空间文件下载');
@@ -921,7 +984,7 @@ describe('SyncEngine uploaded PPTX', () => {
       }
       expect(result.failedDocuments).toEqual([]);
       const text = fs.readFileSync(md, 'utf8');
-      expect(scanner.parseMetadata(text)?.obj_type).toBe('pptx');
+      expect(scanner.parseMetadata(text)).toMatchObject({ obj_type: 'pptx', source_acquisition: mode === 'source' ? 'preview-source' : 'native' });
       expect(text).toMatch(/第 1 页\s+正文甲&乙\s+## 第 2 页\s+本页无可提取文字/);
       const original = text.match(/\((attachments\/presentation-\w+\.pptx)\)/)![1];
       expect(fs.readFileSync(path.join(kb, original))).toEqual(bytes);

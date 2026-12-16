@@ -28,6 +28,7 @@ import { localPathState } from './local-path-state.js';
 import { canonicalizeWatchedRootUrl } from './config-manager.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { presentationRepair } from './presentation-repair.js';
 import { workbookPathForMarkdown } from './workbook-source.js';
 import type { ChangeDetector } from './change-detector.js';
 import type { LocalMapStore } from './local-map-store.js';
@@ -77,6 +78,10 @@ export class MappingService {
   private withRecoveredPath(doc: DocumentRecord): DocumentRecord {
     const recovered = recoverLocalDocument(this.configManager?.getConfig()?.knowledgeBaseRoot ?? '', doc);
     return recovered ? { ...doc, localMdPath: recovered } : doc;
+  }
+
+  private presentationRepair(doc: DocumentRecord) {
+    return presentationRepair(this.configManager?.getConfig()?.knowledgeBaseRoot, doc);
   }
 
   private missingWorkbook(doc: DocumentRecord): boolean {
@@ -237,7 +242,7 @@ export class MappingService {
           hierarchyByObjToken.get(document.objToken) ?? null,
           locallyDeleted,
         ));
-      } else if (state === 'pending_modified' || (state === 'synced' && this.missingWorkbook(document))) {
+      } else if (state === 'pending_modified' || (state === 'synced' && (this.missingWorkbook(document) || this.presentationRepair(document)))) {
         modified.push(this.toStoredChangedDocument(
           document,
           'modified',
@@ -318,6 +323,7 @@ export class MappingService {
       hasChild: document.hasChild ?? false,
       observedObjEditTime: observed,
       syncState: this.storedSyncState(document),
+      ...this.presentationRepair(document),
       xlsxMissing: this.missingWorkbook(document) || undefined,
       // pending_reason 持久标记：media-gap 项在 cached diff 重建时保留
       // 分组身份（前端「图片缺失待修复」分组），不退化为普通 modified。
@@ -346,7 +352,7 @@ export class MappingService {
     return docs
       .filter((doc) => {
         const state = this.storedSyncState(doc);
-        return (state === 'pending_modified' || (state === 'synced' && this.missingWorkbook(doc))) && !blocked.has(doc.objToken);
+        return (state === 'pending_modified' || (state === 'synced' && (this.missingWorkbook(doc) || this.presentationRepair(doc)))) && !blocked.has(doc.objToken);
       })
       .map((doc) => this.toCustomChangedDocument(doc));
   }
@@ -377,6 +383,7 @@ export class MappingService {
       hasChild: doc.hasChild ?? false,
       observedObjEditTime: observed,
       syncState: doc.syncState,
+      ...this.presentationRepair(doc),
       xlsxMissing: this.missingWorkbook(doc) || undefined,
       mediaGapReason: isMediaGapReason(doc.pendingReason) ? doc.pendingReason : undefined,
       localRelPath: doc.localRelPath ?? null,

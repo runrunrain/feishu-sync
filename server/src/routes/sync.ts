@@ -9,7 +9,7 @@
  * Implements the complete synchronization pipeline with SyncEngine integration
  */
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { SyncEngine } from '../modules/sync-engine.js';
 import { IndexScanner } from '../modules/index-scanner.js';
 import { LayoutReconstructor } from '../modules/layout-reconstructor.js';
@@ -251,8 +251,9 @@ syncRoutes.post('/api/sync', async (c) => {
   return c.json(result);
 });
 
-/** Explicitly refresh one mapped sheet using the same planner, locks and atomic commit as sync. */
-syncRoutes.post('/api/sync/refresh-sheet', async (c) => {
+/** Explicit refresh uses the regular sync planner, locks and atomic commit. */
+const refreshMapped = (kind: 'sheet' | 'pptx') => async (c: Context) => {
+  const label = kind === 'sheet' ? '表格' : 'PPTX';
   const body = await c.req.json<{ objToken?: string }>().catch(() => null);
   const token = body?.objToken;
   if (typeof token !== 'string' || !token) return c.json({ error: 'invalid_document', message: '缺少文档标识' }, 400);
@@ -260,8 +261,10 @@ syncRoutes.post('/api/sync/refresh-sheet', async (c) => {
   const config = await (c as any).configManager.load();
   if (!config.knowledgeBaseRoot?.trim()) return c.json({ error: 'knowledge_base_root_not_configured', message: '请先配置知识库根目录。' }, 400);
   const record = store.getDocumentByObjToken(token);
-  if (!record || record.objType !== 'sheet' || record.cloudDeleted || !record.localMdPath || !record.wikiNodeToken) {
-    return c.json({ error: 'sheet_not_refreshable', message: '该表格没有可用的本地映射或云端节点，请先检测并同步。' }, 409);
+  const sourceType = kind === 'pptx' && record?.objType === 'slides' ? 'slides' : kind;
+  if (!record || record.objType !== sourceType || record.cloudDeleted || record.pendingReason === 'local_deleted'
+    || store.isLocalSourceDeleted?.(config.knowledgeBaseRoot, token) || !record.localMdPath || !record.wikiNodeToken) {
+    return c.json({ error: `${kind}_not_refreshable`, message: `该${label}没有可用的本地映射或云端节点，请先检测并同步。` }, 409);
   }
   if (store.isSyncBlocked?.(config.knowledgeBaseRoot, token)) return c.json({ error: 'source_blocked', message: '文档已被屏蔽，请先移出屏蔽名单。' }, 409);
   // P0.1（B4 守卫缺口）：刷新工作簿同样重写原始源文件，构建活跃期 409。
@@ -273,8 +276,10 @@ syncRoutes.post('/api/sync/refresh-sheet', async (c) => {
   }
   try {
     const cloud = await client.getNode(record.wikiNodeToken);
-    if (cloud.obj_token !== token || cloud.obj_type !== 'sheet' || cloud.obj_edit_time == null) {
-      return c.json({ error: 'cloud_identity_changed', message: '云端表格标识或版本不可确认，请先重新检测。' }, 409);
+    const matches = sourceType !== 'pptx' ? cloud.obj_type === sourceType
+      : cloud.obj_type === 'file' && /\.pptx$/i.test(cloud.title?.trim() ?? '');
+    if (cloud.obj_token !== token || !matches || cloud.obj_edit_time == null) {
+      return c.json({ error: 'cloud_identity_changed', message: `云端${label}标识或版本不可确认，请先重新检测。` }, 409);
     }
     const parents: string[] = [];
     if (!record.customFolderId && record.watchedRootId && record.wikiNodeToken !== record.watchedRootId) {
@@ -291,7 +296,8 @@ syncRoutes.post('/api/sync/refresh-sheet', async (c) => {
       if (parent !== record.watchedRootId) return c.json({ error: 'missing_parent_chain', message: '无法确认所属同步根，请先重新检测。' }, 409);
     }
     const doc: ChangedDocument = {
-      objToken: token, objType: 'sheet', title: cloud.title, changeType: 'modified',
+      objToken: token, objType: sourceType, title: cloud.title, changeType: 'modified',
+      pptxUpgrade: sourceType === 'slides' || undefined,
       cloudModifiedTime: new Date(cloud.obj_edit_time * 1000).toISOString(), localSyncedTime: record.lastSyncedAt ?? null,
       localMdPath: record.localMdPath, localRelPath: record.localRelPath, wikiNodeToken: record.wikiNodeToken,
       parentNodeToken: cloud.parent_node_token ?? record.parentNodeToken, spaceId: cloud.space_id ?? record.spaceId,
@@ -305,13 +311,15 @@ syncRoutes.post('/api/sync/refresh-sheet', async (c) => {
       try {
         const { SnapshotService } = await import('../modules/snapshot-service.js');
         new SnapshotService(store, (c as any).configManager, new IndexScanner({ localMapStore: store, larkCliClient: client, config })).generate();
-      } catch (error) { console.warn('[sync] snapshot refresh after sheet refresh failed:', error); }
+      } catch (error) { console.warn('[sync] snapshot refresh after document refresh failed:', error); }
     }
     return c.json(result);
   } catch (error) {
-    return c.json({ error: 'sheet_refresh_failed', message: error instanceof Error ? error.message : String(error) }, 500);
+    return c.json({ error: `${kind}_refresh_failed`, message: error instanceof Error ? error.message : String(error) }, 500);
   }
-});
+};
+syncRoutes.post('/api/sync/refresh-sheet', refreshMapped('sheet'));
+syncRoutes.post('/api/sync/refresh-pptx', refreshMapped('pptx'));
 
 /**
  * POST /api/sync/whiteboard-backfill — P0-S8 存量补齐（设计 §5.8）

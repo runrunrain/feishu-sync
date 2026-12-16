@@ -111,7 +111,8 @@ export function ChangeItem({
   const toast = useToast();
 
   const isDeleted = change.changeType === 'deleted';
-  const StateIcon = change.xlsxMissing && change.syncState === 'synced' ? Wrench : STATE_ICON[change.changeType];
+  const repairLabel = change.pptxUpgrade ? 'PPTX 待升级' : change.pptxMissing ? 'PPTX 待修复' : change.xlsxMissing ? 'Excel 待修复' : null;
+  const StateIcon = repairLabel && change.syncState === 'synced' ? Wrench : STATE_ICON[change.changeType];
   const TypeIcon = TYPE_ICON[change.objType] ?? FileType;
   const isSheet = change.objType === 'sheet';
   const hasSubSheets = isSheet && Array.isArray(sheets) && sheets.length > 0;
@@ -172,7 +173,7 @@ export function ChangeItem({
   };
 
   const displayPath = getDisplayPath(change);
-  const stateLabel = change.xlsxMissing && change.syncState === 'synced' ? 'Excel 待修复' : STATE_LABEL[change.changeType];
+  const stateLabel = repairLabel && change.syncState === 'synced' ? repairLabel : STATE_LABEL[change.changeType];
 
   return (
     <div
@@ -246,8 +247,8 @@ export function ChangeItem({
                 图片缺失
               </span>
             )}
-            {change.xlsxMissing && change.syncState !== 'synced' && (
-              <span className="inline-flex shrink-0 items-center rounded border border-seal/25 bg-seal/10 px-1 py-0.2 text-[10px] text-seal font-sans-ui">Excel 待修复</span>
+            {repairLabel && change.syncState !== 'synced' && (
+              <span className="inline-flex shrink-0 items-center rounded border border-seal/25 bg-seal/10 px-1 py-0.2 text-[10px] text-seal font-sans-ui">{repairLabel}</span>
             )}
 
             {/* 业务标签 */}

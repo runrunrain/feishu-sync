@@ -74,7 +74,7 @@ import {
   type BitableExportResult,
 } from './bitable-exporter.js';
 import { adaptSlidesXmlToMarkdown } from './slides-xml-adapter.js';
-import { stagePptx } from './pptx-source.js';
+import { stagePptx, stageOnlinePresentation, PptxAcquisitionError } from './pptx-source.js';
 import { LarkCliError } from './lark-cli-client.js';
 // P1-S5（设计 §3.1）：同步侧截图只在可选读 scope 已授权时才调用；scope
 // 清单来自 lark-cli-manager 的注册表（无循环依赖：manager 不回依赖本模块）。
@@ -121,6 +121,7 @@ interface FetchedDocument {
   }>;
   /** P1-S5：幻灯片总页数（截图分批与 all-or-none 的页清单来源）。 */
   slideCount?: number;
+  slideTexts?: string[];
   url: string;
   obj_token: string;
 }
@@ -242,6 +243,12 @@ interface ClassifiedSyncFailure {
  * as endlessly retryable made the sync-result screen misleading.
  */
 export function classifySyncFailure(error: unknown): ClassifiedSyncFailure {
+  if (error instanceof PptxAcquisitionError) {
+    return {
+      message: error.message, reasonCode: 'upstream_error', retryable: error.retryable,
+      repairAction: error.retryable ? 'retry' : 'manual_review', suggestedResolution: error.resolution,
+    };
+  }
   if (error instanceof LarkCliError) {
     if (error.code === 'permission') {
       return {
@@ -688,7 +695,7 @@ export class SyncEngine {
     let fetched: FetchedDocument;
 
     if (doc.objType === 'pptx') {
-      // 上传的 PPTX 只支持 Drive 原件下载，须等库外 staging 就绪。
+      // 上传的 PPTX 通过 Drive 下载或预览重建，须等库外 staging 就绪。
       fetched = { content: '', images: [], attachments: [], sheets: [], url: '', obj_token: doc.objToken };
     } else if (doc.objType === 'bitable') {
       // P0 决策（2026-10，同 sheet 3380002 教训）：bitable 走 docs+fetch 会被
@@ -847,12 +854,28 @@ export class SyncEngine {
     // <docname>.csv-data/、base 元数据落 <docname>.base-meta/、附件落
     // attachments/ ——目录约定与 sheet / docx 完全一致。任一硬失败（表清
     // 单/字段/记录读取失败）在此抛出，同步中止不推进 synced 基线。
+    let pptx: Awaited<ReturnType<typeof stagePptx>> | undefined;
     let bitableResult: BitableExportResult | null = null;
     if (doc.objType === 'pptx') {
-      const pptx = await measureSyncPhase('media', () =>
-        stagePptx(this.requireLarkCliClient(), doc.objToken, stagingDocDir));
+      pptx = await measureSyncPhase('media', () =>
+        stagePptx(this.requireLarkCliClient(), doc, stagingDocDir));
       expandedContent = pptx.markdown;
       attachments.push({ token: doc.objToken, path: pptx.file, name: doc.title });
+    } else if (doc.objType === 'slides' && (doc.pptxUpgrade || doc.pptxMissing
+      || typeof this.requireLarkCliClient().exportSlidesPptx === 'function')) {
+      try {
+        pptx = await measureSyncPhase('media', () => stageOnlinePresentation(
+          this.requireLarkCliClient(), doc, stagingDocDir, fetched.slideTexts ?? [],
+          slidesScreenshots.map((shot) => shot.image.path),
+        ));
+        expandedContent = `${pptx.markdown}\n\n${expandedContent}`;
+        attachments.push({ token: doc.objToken, path: pptx.file, name: doc.title + '.pptx' });
+      } catch (error) {
+        // 首次拉取时保留 XML 同步能力。手动升级或已有映射更新必须完整成功。
+        if (doc.changeType !== 'added' || doc.pptxUpgrade || doc.pptxMissing
+          || !(error instanceof PptxAcquisitionError) || error.retryable) throw error;
+        console.warn('[SyncEngine] 在线幻灯片仅同步正文，后续可升级 PPTX', error.message);
+      }
     }
     if (doc.objType === 'bitable') {
       const exporter = new BitableExporter(this.requireLarkCliClient());
@@ -954,7 +977,7 @@ export class SyncEngine {
     // "no prior version" signal for the adapter.
     //    bitable 跳过 LLM（P0 决策）：数据表格 LLM 重排有丢数据风险，
     //    bitable 的 markdown 是 API 数据的确定性投影，必须逐字节可重现。
-    if (this.contentAdapter && options.enableLLM && localMdPath && doc.objType !== 'bitable' && doc.objType !== 'pptx') {
+    if (this.contentAdapter && options.enableLLM && localMdPath && doc.objType !== 'bitable' && !pptx) {
       try {
         const localOldContent = await this.readLocalMarkdown(localMdPath);
         // P3 新接口: ContentAdapter.adaptContent(rawContent, localOld,
@@ -1025,11 +1048,12 @@ export class SyncEngine {
     if (fetched.referenceMap !== undefined) {
       commentExtraction = extractRefmapComments(fetched.referenceMap);
     }
-    if (process.env.FEISHU_SYNC_LEGACY_WRITE === '1' && !workbook && !sheetFallback && doc.objType !== 'pptx') {
+    if (process.env.FEISHU_SYNC_LEGACY_WRITE === '1' && !workbook && !sheetFallback && !pptx) {
       await this.writeLocalMarkdown(localMdPath, finalContent, headerMeta);
       await this.updateLocalMap(doc, localMdPath);
     } else {
       const ir: DocumentIR = {
+        presentation: pptx ? { relativePath: `attachments/${path.basename(pptx.file)}`, mode: pptx.mode } : undefined,
         objToken: doc.objToken,
         wikiNodeToken: headerMeta.wikiNodeToken,
         spaceId: headerMeta.spaceId,
@@ -1283,6 +1307,8 @@ export class SyncEngine {
       attachmentsCount: attachments.length + (bitableResult?.attachments.length ?? 0),
       sheetsCount: sheets.length,
       sheetAcquisition: doc.objType === 'sheet' ? (workbook?.mode ?? 'csv-fallback') : undefined,
+      pptxAcquisition: pptx?.mode,
+      pptxPages: pptx?.pages,
       sheetAcquisitionIssue,
       referencesTruncated: referenceExtraction.truncated ? true : undefined,
     };
@@ -1391,6 +1417,7 @@ export class SyncEngine {
     return {
       content: adapted.markdown,
       slideCount: adapted.slideCount,
+      slideTexts: adapted.slideTexts,
       images: [
         ...adapted.imageTokens
           .filter((token) => tokenPattern.test(token))
