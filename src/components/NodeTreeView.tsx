@@ -729,6 +729,8 @@ export function NodeTreeView({
   const CUSTOM_DOC_ICON: Record<string, typeof FileText> = {
     docx: FileText,
     sheet: Table,
+    bitable: Table,
+    pptx: FileType,
     slides: FileType,
     unknown: FileType,
   };

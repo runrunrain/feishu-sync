@@ -23,7 +23,7 @@ function buildRecoveredPublishedRecord(
   const type = source.objType;
   return {
     objToken: source.objToken, title: source.title,
-    objType: type === 'docx' || type === 'sheet' || type === 'slides' || type === 'bitable' ? type : 'unknown',
+    objType: type === 'docx' || type === 'sheet' || type === 'slides' || type === 'bitable' || type === 'pptx' ? type : 'unknown',
     wikiNodeToken: identity.wiki_node_token ?? null, originalLink: identity.original_link ?? null,
     localMdPath: file, localRelPath: source.relPath,
     lastSyncedAt: '', lastSyncedModifyTime: '', status: 'synced', recoveredLocalVersion: true,

@@ -355,10 +355,11 @@ function planDocument(
   // The wiki traversal intentionally preserves an `unknown` object type so
   // it can be reported instead of silently disappearing.  It is not,
   // however, a supported export contract.  In particular, routing it through
-  // docs+fetch would turn an unsupported file (for example a .pptx) into a
+  // docs+fetch would turn an unsupported file into a
   // late apply failure.  Block it before any target path is considered so a
   // dry-run never advertises it as writable.
-  if (document.objType === 'unknown') {
+  if (!['docx', 'sheet', 'slides', 'bitable', 'pptx'].includes(document.objType)
+    || (document.objType === 'pptx' && !/\.pptx$/i.test(document.title.trim()))) {
     // P2-S8（设计 §4.3/U50）：检测链折叠前携带的真实云端类型透传进
     // blocker 详情（cloudObjType + reason 文案）；未知且不可得时保持
     // 既有文案与字段，行为不变。分类行为本身不变（仍折叠 unknown）。
@@ -371,7 +372,7 @@ function planDocument(
       suggestedResolution: cloudType === 'mindnote'
         ? '思维笔记暂不支持同步，可在飞书中导出为文档后纳入。'
         : cloudType === 'file'
-          ? '云空间文件暂不支持同步。'
+          ? '上传的云空间文件目前仅支持 .pptx。'
           : '确认飞书对象类型并实现对应导出适配器后，再重新生成同步计划。',
       cloudObjType: cloudType || undefined,
     });

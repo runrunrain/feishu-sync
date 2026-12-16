@@ -531,6 +531,18 @@ describe('retired scope cleanup (2026-10：docs:document:read 上游失效)', ()
     expect(DEFAULT_REQUIRED_SCOPES).toContain('docx:document:readonly');
     expect(DEFAULT_REQUIRED_SCOPES).toHaveLength(9);
   });
+
+  it('repairs partial legacy grants and keeps custom requirements on load and update', async () => {
+    const configPath = createTempConfigPath();
+    fs.writeFileSync(configPath, JSON.stringify({ ...baseConfig,
+      requiredScopes: [' custom:read ', 'docs:document:read', 'custom:read', 'wiki:node:retrieve'],
+    }));
+    const manager = new ConfigManager(configPath);
+    expect((await manager.load()).requiredScopes).toEqual(['custom:read', ...DEFAULT_REQUIRED_SCOPES]);
+    expect(JSON.parse(fs.readFileSync(configPath, 'utf8')).requiredScopes).toEqual(['custom:read', ...DEFAULT_REQUIRED_SCOPES]);
+    const updated = await manager.updateConfig({ requiredScopes: ['docs:document:read'] });
+    expect(updated.requiredScopes).toEqual(DEFAULT_REQUIRED_SCOPES);
+  });
 });
 
 // ---------------------------------------------------------------------------

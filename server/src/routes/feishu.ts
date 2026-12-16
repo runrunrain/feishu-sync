@@ -120,11 +120,13 @@ function errorResponse(c: any, code: string, error: unknown) {
 
 /**
  * GET /api/feishu/lark-cli/status - lark-cli 安装/认证/npm 组合状态
+ * ?npmOnly=1 仅查询 npm 与 registry 版本，避免设置页重复检测认证。
  * → { larkCliInstalled, larkCliVersion?, authReady, missingScopes, error?, npmAvailable, npmPath }
  */
 feishuRoutes.get('/api/feishu/lark-cli/status', async (c) => {
   try {
     const manager = requireLarkCliManager(c);
+    if (c.req.query('npmOnly') === '1') return c.json(await manager.getNpmStatus());
     return c.json(await manager.getToolStatus());
   } catch (error) {
     return errorResponse(c, 'lark_cli_status_failed', error);
@@ -147,7 +149,7 @@ feishuRoutes.post('/api/feishu/lark-cli/install', async (c) => {
 
 /**
  * POST /api/feishu/auth/device/start - 发起 Device Flow
- * body { mode?, scopeSet?, includeOptionalScopes? }；scopeSet='write' 时请求集并入
+ * body { mode?, scopeSet?, includeOptionalScopes?, includeFileDownload? }；scopeSet='write' 时请求集并入
  * WRITE_SCOPES（S12 写回授权入口；缺省 read，与既有读链路一致）。
  * P1-B（设计 §3.4）：includeOptionalScopes=true 时把已开启功能的可选读
  * scope 并入请求集（scopeSet 沿用当前值：body 未显式携带时由 Manager 按
@@ -156,7 +158,7 @@ feishuRoutes.post('/api/feishu/lark-cli/install', async (c) => {
  * 已有进行中流程时 409 device_auth_in_progress。
  */
 feishuRoutes.post('/api/feishu/auth/device/start', async (c) => {
-  let body: { mode?: unknown; scopeSet?: unknown; includeOptionalScopes?: unknown };
+  let body: { mode?: unknown; scopeSet?: unknown; includeOptionalScopes?: unknown; includeFileDownload?: unknown };
   try {
     const text = await c.req.text();
     body = text ? JSON.parse(text) : {};
@@ -176,15 +178,19 @@ feishuRoutes.post('/api/feishu/auth/device/start', async (c) => {
   if (body.includeOptionalScopes !== undefined && typeof body.includeOptionalScopes !== 'boolean') {
     return c.json({ error: 'invalid_body', message: 'includeOptionalScopes 只接受 boolean' }, 400);
   }
+  if (body.includeFileDownload !== undefined && typeof body.includeFileDownload !== 'boolean') {
+    return c.json({ error: 'invalid_body', message: 'includeFileDownload 只接受 boolean' }, 400);
+  }
   try {
     const manager = requireLarkCliManager(c);
     // includeOptionalScopes 且未显式指定 scopeSet → 不传 scopeSet，交 Manager
     // 按已授集合自动判定（write ⊇ WRITE_SCOPES else read，§3.4）。
-    const options: { scopeSet?: 'read' | 'write'; includeOptionalScopes?: boolean } = {};
+    const options: { scopeSet?: 'read' | 'write'; includeOptionalScopes?: boolean; includeFileDownload?: boolean } = {};
     if (body.scopeSet !== undefined || !includeOptionalScopes) {
       options.scopeSet = scopeSet;
     }
     if (includeOptionalScopes) options.includeOptionalScopes = true;
+    if (body.includeFileDownload) options.includeFileDownload = true;
     return c.json(await manager.startDeviceAuth(mode, options));
   } catch (error) {
     return errorResponse(c, 'device_auth_start_failed', error);

@@ -289,6 +289,26 @@ describe('BitableExporter.exportBitable — full pipeline', () => {
     }
   });
 
+  it('follows explicit has_more even when the server returns a short page', async () => {
+    const staging = tmpStaging();
+    try {
+      const state = setupMatrixState();
+      const client = makeClient(state);
+      const offsets: number[] = [];
+      client.listBaseRecords = async ({ offset }) => {
+        offsets.push(offset);
+        return { items: [{ record_id: 'r' + offset, fields: {} }], has_more: offset === 0 };
+      };
+      const result = await new BitableExporter(client).exportBitable({
+        baseToken: 'bas3TestToken', title: '短页', stagingDocDir: staging, docname: '短页',
+      });
+      expect(offsets.slice(0, 2)).toEqual([0, 1]);
+      expect(result.sections[0].recordCount).toBe(2);
+    } finally {
+      fs.rmSync(staging, { recursive: true, force: true });
+    }
+  });
+
   it('paginates record-list with offset increments across 2 pages (1500 records, page size 1000)', async () => {
     const staging = tmpStaging();
     try {

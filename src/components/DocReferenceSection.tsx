@@ -15,6 +15,7 @@ const TYPE_LABEL: Record<string, string> = {
   wiki: '文档',
   sheet: '表格',
   bitable: '多维表格',
+  pptx: 'PowerPoint',
   slides: '幻灯片',
   mindnote: '思维笔记',
   file: '文件',

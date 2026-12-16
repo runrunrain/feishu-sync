@@ -16,7 +16,7 @@ import {
   cancelDeviceAuthRemote,
   completeConfigInit,
   completeDeviceAuth,
-  getLarkCliStatus,
+  getLarkCliNpmStatus,
   installLarkCli,
   startConfigInit,
   startDeviceAuth,
@@ -24,8 +24,9 @@ import {
   type DeviceAuthMode,
   type DeviceAuthCompleteResult,
   type LarkCliInstallResult,
-  type LarkCliToolStatus,
+  type LarkCliNpmStatus,
 } from '../api/client';
+import type { AuthStatus } from '../types';
 
 type DeviceAuthPhase =
   | 'idle'
@@ -83,8 +84,7 @@ function openInBrowser(url: string): void {
 }
 
 interface UseLarkCliSetupResult {
-  toolStatus: LarkCliToolStatus | null;
-  statusLoading: boolean;
+  npmStatus: LarkCliNpmStatus | null;
   statusError: string | null;
   refreshStatus: () => Promise<void>;
 
@@ -104,9 +104,10 @@ interface UseLarkCliSetupResult {
   authPhase: DeviceAuthPhase;
   authSession: ActiveDeviceAuthSession | null;
   authError: string | null;
-  authMode: DeviceAuthMode;
+  authMode: DeviceAuthMode | 'file_download';
   authAccount: DeviceAuthCompleteResult['account'] | null;
-  startAuth: (mode?: DeviceAuthMode) => Promise<void>;
+  missingAdditionalScopes: string[];
+  startAuth: (mode?: DeviceAuthMode | 'file_download') => Promise<void>;
   /** 服务端停止授权进程后才允许重试。 */
   cancelAuth: () => Promise<void>;
   /** failed → idle，供「重试」前的状态复位。 */
@@ -114,10 +115,10 @@ interface UseLarkCliSetupResult {
 }
 
 export function useLarkCliSetup(
-  options: { onStatusChanged?: () => void } = {},
+  { authStatus, refresh }: { authStatus: AuthStatus | null; refresh: () => Promise<void> },
 ): UseLarkCliSetupResult {
-  const [toolStatus, setToolStatus] = useState<LarkCliToolStatus | null>(null);
-  const [statusLoading, setStatusLoading] = useState(true);
+  const [npmStatus, setNpmStatus] = useState<LarkCliNpmStatus | null>(null);
+  const npmRequest = useRef(0);
   const [statusError, setStatusError] = useState<string | null>(null);
 
   const [installing, setInstalling] = useState(false);
@@ -132,32 +133,36 @@ export function useLarkCliSetup(
   const [authPhase, setAuthPhase] = useState<DeviceAuthPhase>('idle');
   const [authSession, setAuthSession] = useState<ActiveDeviceAuthSession | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [authMode, setAuthMode] = useState<DeviceAuthMode>('reauthorize');
+  const [authMode, setAuthMode] = useState<DeviceAuthMode | 'file_download'>('reauthorize');
   const [authAccount, setAuthAccount] = useState<DeviceAuthCompleteResult['account'] | null>(null);
+  const [missingAdditionalScopes, setMissingAdditionalScopes] = useState<string[]>([]);
   const authGenerationRef = useRef(0);
   const authStartingRef = useRef(false);
   const authSessionRef = useRef<ActiveDeviceAuthSession | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
-  const onStatusChangedRef = useRef(options.onStatusChanged);
-  onStatusChangedRef.current = options.onStatusChanged;
-
-  const refreshStatus = useCallback(async () => {
-    setStatusLoading(true);
+  const refreshNpm = useCallback(async () => {
+    const id = ++npmRequest.current;
     try {
-      const status = await getLarkCliStatus();
-      setToolStatus(status);
+      const status = await getLarkCliNpmStatus();
+      if (id !== npmRequest.current) return;
+      setNpmStatus(status);
       setStatusError(null);
     } catch (err) {
-      setStatusError(errorMessage(err, '检查 lark-cli 状态失败'));
-    } finally {
-      setStatusLoading(false);
+      if (id !== npmRequest.current) return;
+      setNpmStatus(null);
+      setStatusError(errorMessage(err, '检查 npm 状态失败'));
     }
   }, []);
 
   useEffect(() => {
-    void refreshStatus();
-  }, [refreshStatus]);
+    void refreshNpm();
+  }, [refreshNpm]);
+
+  const refreshStatus = useCallback(async () => {
+    void refreshNpm();
+    await refresh();
+  }, [refreshNpm, refresh]);
 
   const install = useCallback(async () => {
     setInstalling(true);
@@ -166,7 +171,6 @@ export function useLarkCliSetup(
       const result = await installLarkCli();
       setInstallResult(result);
       await refreshStatus();
-      onStatusChangedRef.current?.();
     } catch (err) {
       setInstallResult({
         ok: false,
@@ -192,8 +196,7 @@ export function useLarkCliSetup(
         // 刷新后 not_configured 消失 → 状态变为「未认证」→ 自动引导链的
         // auth 分支接手（见下方 auto-bootstrap effect），安装→配置→认证
         // 全链路连续衔接。
-        await refreshStatus();
-        onStatusChangedRef.current?.();
+        await refresh();
       } else {
         setConfigInitPhase('failed');
         setConfigInitError(result.error || result.output || '初始化配置失败，请重试');
@@ -213,7 +216,7 @@ export function useLarkCliSetup(
       clearTimeout(timer);
       if (configInitAbortRef.current === controller) configInitAbortRef.current = null;
     }
-  }, [refreshStatus]);
+  }, [refresh]);
 
   const handleStartConfigInit = useCallback(async () => {
     setConfigInitPhase('starting');
@@ -258,20 +261,23 @@ export function useLarkCliSetup(
     try {
       const result = await completeDeviceAuth(session.deviceCode, { signal: controller.signal });
       if (authGenerationRef.current !== generation) return;
+      // 服务端已返回最终结果并释放会话，失败重试也不能再取消这个旧设备码。
+      setAuthSession(null);
+      authSessionRef.current = null;
       const accountConfirmed = result.account?.id
-        && (session.mode !== 'switch_account' || result.account.id !== session.previousAccount?.id);
-      if (result.ok && result.ready && result.verified && accountConfirmed) {
+        && (!session.previousAccount?.id || (session.mode === 'switch_account'
+          ? result.account.id !== session.previousAccount.id
+          : result.account.id === session.previousAccount.id));
+      if (result.ok && result.ready && result.verified && accountConfirmed && !result.missingScopes?.length) {
         setAuthPhase('success');
+        setMissingAdditionalScopes(result.missingAdditionalScopes ?? []);
         setAuthAccount(result.account ?? null);
-        setAuthSession(null);
-        authSessionRef.current = null;
         setAuthError(null);
       } else {
         setAuthPhase('failed');
         setAuthError(result.error || '本次授权未通过账号和权限验证，请重试；若权限被管理员收回，请联系管理员。');
       }
-      await refreshStatus();
-      onStatusChangedRef.current?.();
+      await refresh();
     } catch (err) {
       if (authGenerationRef.current !== generation) return;
       if (controller.signal.aborted) {
@@ -283,22 +289,30 @@ export function useLarkCliSetup(
       clearTimeout(timer);
       if (abortRef.current === controller) abortRef.current = null;
     }
-  }, [refreshStatus]);
+  }, [refresh]);
 
-  const startAuth = useCallback(async (mode: DeviceAuthMode = 'reauthorize') => {
+  const startAuth = useCallback(async (mode: DeviceAuthMode | 'file_download' = 'reauthorize') => {
     if (authStartingRef.current) return;
     authStartingRef.current = true;
     const generation = ++authGenerationRef.current;
     abortRef.current?.abort();
     setAuthPhase('starting');
     setAuthMode(mode);
+    setInstallResult(null);
+    setMissingAdditionalScopes([]);
     setAuthAccount(null);
     setAuthError(null);
     try {
       // 超时/请求断开后先结束旧服务端流程，不留下阻止换号的挂起会话。
-      if (authSessionRef.current) await cancelDeviceAuthRemote(authSessionRef.current.deviceCode);
+      if (authSessionRef.current) {
+        await cancelDeviceAuthRemote(authSessionRef.current.deviceCode);
+        authSessionRef.current = null;
+        setAuthSession(null);
+      }
       // 将已开启功能的可选权限加入授权，并让服务端保留当前读写权限档位。
-      const result = await startDeviceAuth(mode, { includeOptionalScopes: true });
+      const result = mode === 'file_download'
+        ? await startDeviceAuth('reauthorize', { includeOptionalScopes: true, includeFileDownload: true })
+        : await startDeviceAuth(mode, { includeOptionalScopes: true });
       if (authGenerationRef.current !== generation) {
         await cancelDeviceAuthRemote(result.deviceCode);
         return;
@@ -330,13 +344,12 @@ export function useLarkCliSetup(
       setAuthSession(null);
       setAuthError(null);
       setAuthPhase('idle');
-      await refreshStatus();
-      onStatusChangedRef.current?.();
+      await refresh();
     } catch (err) {
       setAuthPhase('failed');
       setAuthError(errorMessage(err, '取消授权失败，请重试'));
     }
-  }, [refreshStatus]);
+  }, [refresh]);
 
   const resetAuth = useCallback(() => {
     setAuthPhase('idle');
@@ -344,29 +357,27 @@ export function useLarkCliSetup(
   }, []);
 
   // 让用户先选择重新授权或换号，失效状态下不再自动拉起旧账号授权。
-  const configInitNeeded = toolStatus?.error?.includes(CONFIG_NEEDED_MARK) ?? false;
+  const configInitNeeded = authStatus?.larkCliInstalled === true
+    && !authStatus.ready && !!authStatus.error?.includes(CONFIG_NEEDED_MARK);
   // 「已安装 + 未配置」时自动发起 config init（同样每会话一次）。安装
   // 完成后由用户选择账号并发起认证。
   const autoConfigInitStartedRef = useRef(false);
   useEffect(() => {
     if (
-      statusLoading
+      installing
       || autoConfigInitStartedRef.current
       || configInitPhase !== 'idle'
       || authPhase !== 'idle'
-      || !toolStatus
-      || toolStatus.larkCliInstalled !== true
       || !configInitNeeded
     ) {
       return;
     }
     autoConfigInitStartedRef.current = true;
     void handleStartConfigInit();
-  }, [statusLoading, toolStatus, configInitPhase, authPhase, configInitNeeded, handleStartConfigInit]);
+  }, [installing, configInitPhase, authPhase, configInitNeeded, handleStartConfigInit]);
 
   return {
-    toolStatus,
-    statusLoading,
+    npmStatus,
     statusError,
     refreshStatus,
     installing,
@@ -384,6 +395,7 @@ export function useLarkCliSetup(
     authError,
     authMode,
     authAccount,
+    missingAdditionalScopes,
     startAuth,
     cancelAuth,
     resetAuth,

@@ -146,7 +146,7 @@ export interface ParsedMetadata {
   obj_token?: string;
   wiki_node_token?: string;
   space_id?: string;
-  obj_type?: 'docx' | 'sheet' | 'slides' | 'bitable' | 'unknown';
+  obj_type?: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
   original_link?: string;
   fetch_date?: string;
   last_synced_modify_time?: string;
@@ -526,7 +526,7 @@ export class IndexScanner {
    *     obj_token: <TOKEN>
    *     wiki_node_token: <TOKEN>
    *     space_id: <ID>
-   *     obj_type: docx | sheet | slides | bitable
+   *     obj_type: docx | sheet | slides | bitable | pptx
    *     original_link: https://xxx.feishu.cn/wiki/<TOKEN>
    *     fetch_date: YYYY-MM-DD
    *     last_synced_modify_time: ISO8601
@@ -594,6 +594,7 @@ export class IndexScanner {
         || typeHint === 'sheet'
         || typeHint === 'slides'
         || typeHint === 'bitable'
+        || typeHint === 'pptx'
       ) {
         result.obj_type = typeHint;
       }
@@ -805,6 +806,7 @@ export class IndexScanner {
             || val === 'sheet'
             || val === 'slides'
             || val === 'bitable'
+            || val === 'pptx'
           ) {
             result.obj_type = val;
           }

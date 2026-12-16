@@ -104,7 +104,7 @@ export interface PathResolveInput {
    * and bitables (both export per-table raw CSVs beside the markdown).
    * Defaults to treating non-sheet/non-bitable as null csv dir.
    */
-  objType?: 'docx' | 'sheet' | 'slides' | 'bitable' | 'unknown';
+  objType?: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
 }
 
 /** Windows + POSIX reserved basenames (case-insensitive). */

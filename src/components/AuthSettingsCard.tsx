@@ -52,14 +52,15 @@ function openUrlInBrowser(url: string): void {
 
 export function AuthSettingsCard() {
   const { authStatus, loading, ready, error, refresh } = useAuthStatus();
-  const setup = useLarkCliSetup({ onStatusChanged: refresh });
+  const setup = useLarkCliSetup({ authStatus, refresh });
   const [urlCopied, setUrlCopied] = useState(false);
+  const [installAction, setInstallAction] = useState<'安装' | '更新'>('更新');
 
-  const toolStatus = setup.toolStatus;
-  const larkCliMissing = toolStatus != null && !toolStatus.larkCliInstalled;
-  const npmMissing =
-    setup.installResult?.reason === 'npm_not_found'
-    || (toolStatus != null && !toolStatus.npmAvailable);
+  const installed = ready || !!authStatus?.larkCliVersion || authStatus?.larkCliInstalled === true;
+  const larkCliMissing = !installed && authStatus?.larkCliInstalled === false;
+  const npmMissing = setup.npmStatus?.npmAvailable === false;
+  const result = setup.installResult;
+  const installDetails = [...new Set([result?.error?.trim(), result?.output?.trim()].filter(Boolean))].join('\n');
   const authActive = ['starting', 'waiting', 'completing', 'cancelling'].includes(setup.authPhase);
   const configActive = ['starting', 'waiting', 'completing'].includes(setup.configInitPhase);
   const hasAccount = authStatus?.account != null;
@@ -74,16 +75,17 @@ export function AuthSettingsCard() {
         : <AlertCircle className="w-5 h-5 text-seal" />;
 
   const handleRecheck = () => {
-    void refresh();
     void setup.refreshStatus();
   };
 
   const handleInstall = () => {
+    setInstallAction('安装');
     void setup.install();
   };
 
   const handleUpdate = () => {
     if (window.confirm('确认更新 lark-cli 到最新版本？更新期间同步将短暂不可用。')) {
+      setInstallAction('更新');
       void setup.install();
     }
   };
@@ -113,22 +115,14 @@ export function AuthSettingsCard() {
     if (msg.includes('尚未完成初始配置')) {
       return 'lark-cli 需要先完成一次初始配置（在浏览器中创建 CLI 应用授权），点击下方「初始化 lark-cli 配置」即可';
     }
-    // 中英文都识别：服务端未安装/未找到文案是中文（未找到 lark-cli…），
-    // 只有英文关键词会漏掉并退化为裸错误文本。
-    if (
-      msg.includes('not installed')
-      || msg.includes('not found')
-      || msg.includes('未安装')
-      || msg.includes('未找到')
-    ) {
-      // 包名必须是 @larksuite/cli：registry 上的 `lark-cli` 是无关占位包。
-      return 'lark-cli 未安装。可点击上方按钮一键安装，或在终端执行：npm install -g @larksuite/cli';
+    if (larkCliMissing) {
+      return '如果已安装 lark-cli，请检查 PATH 后重新检测。';
     }
-    if (msg.includes('not authenticated') || msg.includes('not logged in')) {
-      return '尚未登录飞书。可点击上方按钮开始认证，或在终端执行：lark-cli auth login --scope';
+    if (msg.includes('not authenticated') || msg.includes('not logged in') || msg.startsWith('未认证')) {
+      return `尚未登录飞书。请点击「${authActionLabel}」，在浏览器中核对账号和所需权限。`;
     }
     if (/expired|过期/i.test(msg)) {
-      return '认证已过期。点击「重新认证」，在浏览器中确认当前飞书账号并同意授权后即可恢复。';
+      return `认证已过期。点击「${authActionLabel}」，在浏览器中确认当前飞书账号并同意授权。`;
     }
     if (authStatus.missingScopes?.length) {
       return `缺失必需权限：${authStatus.missingScopes.join('、')}。可点击「${authActionLabel}」补齐授权`;
@@ -144,8 +138,8 @@ export function AuthSettingsCard() {
           <h2 className="text-base font-kai font-medium text-ink">飞书认证</h2>
         </div>
         <div className="flex items-center gap-2">
-          {setup.toolStatus?.larkCliInstalled && (
-            <Button variant="secondary" size="sm" onClick={handleUpdate} loading={setup.installing}>
+          {installed && (
+            <Button variant="secondary" size="sm" onClick={handleUpdate} loading={setup.installing} disabled={authActive || configActive}>
               <RotateCcw className="w-3.5 h-3.5" />
               更新 lark-cli
             </Button>
@@ -178,7 +172,7 @@ export function AuthSettingsCard() {
             <p className="text-xs text-ink-soft">{authStatus.verified ? '已通过联网验证' : '尚未通过联网验证'}</p>
           </div>
         )}
-        {toolStatus?.larkCliInstalled && !setup.configInitNeeded && (
+        {installed && !setup.configInitNeeded && (
           <div className="flex flex-wrap items-center gap-2">
             <Button variant={ready ? 'secondary' : 'primary'} size="sm" disabled={authActive || configActive || setup.installing} onClick={handleStartAuth}>
               <KeyRound className="w-3.5 h-3.5" />
@@ -187,6 +181,13 @@ export function AuthSettingsCard() {
             <Button variant="secondary" size="sm" disabled={authActive || configActive || setup.installing} onClick={() => void setup.startAuth('switch_account')}>
               切换飞书账号
             </Button>
+            {ready && !authStatus?.currentScopes?.includes('drive:file:download') && (
+              <Button variant="secondary" size="sm" disabled={authActive || configActive || setup.installing}
+                title="同步上传的 PPTX 原件需要云空间文件下载权限（drive:file:download）"
+                onClick={() => void setup.startAuth('file_download')}>
+                授权云空间文件下载
+              </Button>
+            )}
           </div>
         )}
 
@@ -196,7 +197,7 @@ export function AuthSettingsCard() {
             {(() => {
               // 版本对比着色（2026-09）：最新=绿 / 落后=琥珀+可更新 / 无最新信息=中性。
               const current = authStatus.larkCliVersion!.replace(/^lark-cli version\s*/i, '').replace(/^v/, '');
-              const latest = setup.toolStatus?.latestLarkCliVersion?.replace(/^v/, '');
+              const latest = setup.npmStatus?.latestLarkCliVersion?.replace(/^v/, '');
               const upToDate = latest != null && current === latest;
               const outdated = latest != null && current !== latest;
               const colorCls = upToDate
@@ -231,7 +232,7 @@ export function AuthSettingsCard() {
             </div>
             {setup.authSession && (
               <>
-            {setup.authMode === 'reauthorize' && setup.authSession.previousAccount && (
+            {setup.authMode !== 'switch_account' && setup.authSession.previousAccount && (
               <p className="text-sm text-ink leading-relaxed">
                 请在浏览器授权页确认当前飞书账号
                 {`（${setup.authSession.previousAccount.name || setup.authSession.previousAccount.id}）`}并同意授权。
@@ -278,6 +279,12 @@ export function AuthSettingsCard() {
                 : ''}
               ，再点击「同意授权」。
             </p>
+            {!!setup.authSession.skippedScopes?.length && (
+              <p className="text-sm text-seal-2 break-words">
+                飞书拒绝了原权限列表，本次未申请以下权限。请联系管理员核对应用权限后重新认证。
+                {setup.authSession.skippedScopes.join('、')}
+              </p>
+            )}
               </>
             )}
           </div>
@@ -291,9 +298,9 @@ export function AuthSettingsCard() {
             </p>
             <p className="text-sm text-seal-2">{setup.authError || '认证未完成'}</p>
             <div className="flex items-center gap-2">
-              <Button variant="primary" size="sm" onClick={() => void setup.startAuth(setup.authMode)}>
+              <Button variant="primary" size="sm" disabled={setup.installing || configActive || !installed} onClick={() => void setup.startAuth(setup.authMode)}>
                 <RefreshCw className="w-3.5 h-3.5" />
-                {setup.authMode === 'switch_account' ? '重试切换账号' : '重试认证'}
+                {setup.authMode === 'switch_account' ? '重试切换账号' : setup.authMode === 'file_download' ? '重试下载授权' : '重试认证'}
               </Button>
               <Button variant="ghost" size="sm" onClick={setup.resetAuth}>
                 返回
@@ -301,12 +308,18 @@ export function AuthSettingsCard() {
             </div>
           </div>
         )}
-        {!authActive && setup.authPhase === 'success' && (
+        {!authActive && setup.authPhase === 'success' && ready && setup.authAccount?.id === authStatus?.account?.id && (
           <div className="p-3 rounded-md border border-jade/30 bg-jade/5">
             <p className="text-sm text-jade">
-              {setup.authMode === 'switch_account' ? '账号切换成功' : hasAccount ? '重新认证成功' : '认证成功'}，
+              {setup.missingAdditionalScopes.length ? '同步所需权限已就绪' : setup.authMode === 'switch_account' ? '账号切换成功' : '认证成功'}，
               已联网验证 {setup.authAccount?.name || setup.authAccount?.id || '当前账号'}。
             </p>
+            {setup.missingAdditionalScopes.length > 0 && (
+              <p className="text-sm text-seal-2 break-words">
+                未获得以下附加权限，相关功能可能不可用。请重新认证并检查勾选项，若授权页没有对应选项，请联系管理员。
+                {setup.missingAdditionalScopes.join('、')}
+              </p>
+            )}
             {setup.authMode === 'switch_account' && <p className="text-xs text-ink-soft mt-1">同步知识库还需要为新账号单独授予文档访问权限。</p>}
           </div>
         )}
@@ -334,19 +347,13 @@ export function AuthSettingsCard() {
                 <p className="text-sm text-ink leading-relaxed">
                   {setup.installing
                     ? '正在通过 npm 安装 lark-cli，可能需要数分钟，请勿关闭应用…'
-                    : 'lark-cli 尚未安装。点击下方按钮通过 npm 一键安装（已安装则更新到最新版）。'}
+                    : '未检测到 lark-cli。可通过 npm 一键安装。'}
                 </p>
                 <Button variant="primary" size="sm" onClick={handleInstall} loading={setup.installing}>
                   <Download className="w-3.5 h-3.5" />
                   一键安装 lark-cli
                 </Button>
               </>
-            )}
-            {setup.installResult && !setup.installResult.ok
-              && setup.installResult.reason !== 'npm_not_found' && (
-              <pre className="max-h-32 overflow-auto text-[11px] font-mono text-ink-faint bg-paper border border-line rounded p-2 whitespace-pre-wrap">
-                {setup.installResult.output || setup.installResult.error || '安装失败'}
-              </pre>
             )}
           </div>
         )}
@@ -427,14 +434,13 @@ export function AuthSettingsCard() {
         {!authActive
           && setup.authPhase !== 'failed'
           && setup.authPhase !== 'success'
-          && !larkCliMissing
+          && installed
           && !setup.configInitNeeded
-          && toolStatus != null
-          && !toolStatus.authReady && (
+          && !ready && (
           <div className="p-3 rounded-md border border-line bg-paper-2/60 space-y-3">
             <p className="text-sm text-ink leading-relaxed">
-              {toolStatus.missingScopes && toolStatus.missingScopes.length > 0
-                ? `已安装 lark-cli 但缺少必需权限：${toolStatus.missingScopes.join('、')}。点击上方「${authActionLabel}」并在浏览器确认即可补齐。`
+              {authStatus?.missingScopes && authStatus.missingScopes.length > 0
+                ? `已安装 lark-cli 但缺少必需权限：${authStatus.missingScopes.join('、')}。点击上方「${authActionLabel}」并在浏览器确认即可补齐。`
                 : hasAccount
                   ? '请重新认证当前账号。'
                   : '请完成飞书认证。'}
@@ -442,24 +448,24 @@ export function AuthSettingsCard() {
           </div>
         )}
 
-        {/* ── 更新结果反馈（已就绪态的「更新 lark-cli」） ──────────── */}
-        {ready && setup.installResult && !setup.installing && (
+        {setup.statusError && <p className="text-sm text-seal-2">无法检测 npm 状态。{setup.statusError}</p>}
+        {/* 安装、更新共用一个反馈区，账号未就绪时也要展示诊断。 */}
+        {result && !setup.installing && (
           <div
             className={`p-3 rounded-md border space-y-2 ${
-              setup.installResult.ok
+              result.ok
                 ? 'border-jade/30 bg-jade/5 text-jade'
                 : 'border-seal-2/30 bg-seal-2/5 text-seal-2'
             }`}
           >
             <p className="text-sm font-medium">
-              {setup.installResult.ok
-                ? `lark-cli 已更新到 ${setup.installResult.version || '最新版本'}`
-                : `更新失败（${setup.installResult.reason ?? '未知原因'}），可稍后重试`}
+              {result.ok
+                ? `lark-cli ${installAction}成功（${result.version || '最新版本'}）`
+                : `${installAction}失败（${result.reason ?? '未知原因'}）`}
             </p>
-            {!setup.installResult.ok && (setup.installResult.error || setup.installResult.output) && (
-              <pre className="max-h-32 overflow-auto text-[11px] font-mono text-ink-faint bg-paper border border-line rounded p-2 whitespace-pre-wrap">
-                {setup.installResult.error ? `${setup.installResult.error}\n` : ''}
-                {setup.installResult.output}
+            {!result.ok && installDetails && (
+              <pre className="max-h-48 overflow-auto text-xs font-mono text-ink-soft bg-paper border border-line rounded p-2 whitespace-pre-wrap break-words">
+                {installDetails}
               </pre>
             )}
           </div>

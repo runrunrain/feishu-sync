@@ -63,6 +63,8 @@ interface ChangeItemProps {
 const TYPE_ICON = {
   docx: FileText,
   sheet: Table,
+  bitable: Table,
+  pptx: FileType,
   slides: FileType,
   unknown: FileType,
 };

@@ -142,7 +142,7 @@ export interface ChangedDocument {
   localDeleted?: boolean;
   xlsxMissing?: boolean;
   objToken: string;
-  objType: 'docx' | 'sheet' | 'slides' | 'unknown';
+  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
   title: string;
   changeType: 'modified' | 'added' | 'deleted';
   cloudModifiedTime: string;
@@ -256,7 +256,7 @@ export interface FeishuPendingItem {
 export interface PlannedSyncDocument {
   objToken: string;
   title: string;
-  objType: 'docx' | 'sheet' | 'slides' | 'unknown';
+  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
   changeType: 'modified' | 'added' | 'deleted';
   action: 'create' | 'replace' | 'blocked';
   localMdPath: string | null;
@@ -299,6 +299,8 @@ export interface ChangeDetectionResult {
 
 export interface AuthStatus {
   ready: boolean;
+  /** 与账号和版本来自同一次检测。只有明确找不到 CLI 时为 false。 */
+  larkCliInstalled?: boolean;
   larkCliVersion?: string;
   currentScopes?: string[];
   missingScopes?: string[];
@@ -579,7 +581,7 @@ export interface MappingNode {
   obj_token: string;
   wiki_node_token: string | null;
   space_id: string | null;
-  obj_type: 'docx' | 'sheet' | 'slides' | 'unknown';
+  obj_type: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
   title: string;
   local_path: string;
   parent_node_token: string | null;

@@ -9,14 +9,20 @@
 | 安装依赖或启动脚本报 Node 版本错误 | 运行环境要求 Node `^22.19.0 \|\| ^24.0.0`（package.json `engines`） | 安装 Node 22.19+ 或 24 LTS 后重试；不要用 Node 18 |
 | `npm run dev:all` 时 server 报 `EADDRINUSE 127.0.0.1:3001` | standalone server 固定监听 3001，本机其他服务占用 | **同时**设置 `FEISHU_SYNC_PORT`（server 监听）与 `BACKEND_PORT`（vite 代理目标，缺省也是 3001，`vite.config.ts`）为同一端口；只改 server 侧代理仍指向 3001。打包应用的 server 运行在 utilityProcess 子进程、端口 0 自动分配（`electron/server-process.ts`），不受此影响 |
 | 浏览器（dev:all）调 API 全部 401 | standalone 也启用鉴权，desktop token 每次随机（控制台只提示配置环境变量，不打印令牌） | 服务端与 vite 两侧设置同一 `FEISHU_SYNC_DEV_TOKEN`（vite 代理自动注入该令牌，`vite.config.ts`） |
-| 提示找不到 lark-cli | lark-cli 未安装或不在 PATH | 在应用「设置 → 认证与授权」内安装/更新（应用内托管，`server/src/modules/lark-cli-manager.ts`）；部署级逃生口为 `LARK_CLI_PATH` 环境变量 |
+| 提示找不到 lark-cli | lark-cli 未安装或不在 PATH | 在「设置 → 飞书认证」中重新检测，确认缺失后再安装。版本、安装状态和账号来自同一次检测，npm 最新版本查询失败不影响认证 |
+| 安装或更新失败（`npm_failed`） | npm 进程异常退出或超时 | 查看失败框中的退出码、信号、重试原因和日志。若 npm 没有输出，在终端运行 `npm config get cache`，到返回目录的 `_logs` 下按时间检查日志。账号已就绪时无需为此重新认证 |
 
 ## 飞书授权与同步
 
 | 症状 | 原因 | 处置 |
 |---|---|---|
 | 授权状态显示未就绪 | lark-cli 未登录或 user 认证态失效 | 在设置页走设备授权引导；应用启动时会做 version + auth + scopes 三段校验（`LarkCliClient.checkAuthReady`） |
+| 重新认证后提示权限不足 | 旧配置缺项、浏览器漏选或应用未获批准 | 更新后首次加载会补齐 9 项同步权限。用原账号重新认证并核对勾选项，授权页没有的权限请管理员检查。换账号时使用「切换飞书账号」 |
+| 同步已就绪但附加权限未获得 | 历史权限被拒绝或授权页未授予某些权限 | 查看提示中的具体权限。截图等可选功能可能不可用，基础同步仍可使用。显式申请写回时会额外核验写权限 |
 | 报 `missing_scope`（如幻灯片截图、写回飞书） | 当前授权缺少对应 scope | 按应用内增量授权提示补授权；例如写回需要 `docx:document:write_only`（`feishuWrite` 默认关闭） |
+| 多维表格导出报 `unsafe output path` | 旧版本向 CLI 传入了绝对输出路径 | 使用修复版后重新检测并同步失败项。新版为每页设置独立的临时工作目录，向 CLI 传相对路径，无需手动创建 `/tmp` |
+| 上传的 PPTX 显示 `unsupported_type` 或缺少下载权限 | 旧版本将上传文件归为未知类型，或当前账号尚未获得文件下载权限 | 使用修复版后点「立即检测」。若提示缺少 `drive:file:download`，到「设置 → 飞书认证 → 授权云空间文件下载」确认授权。若仍报无权限，请文档所有者检查账号的访问与下载权限 |
+| PPTX 解析失败或某页无文字 | 文件损坏、加密、超限，或该页只有图片 | 原件上限 256 MiB，读取的 XML 合计上限 64 MiB，最多 5000 页。检查源文件能否正常打开。图片页不做 OCR，可通过同步后的原件查看版式和图片 |
 | 同步列表出现带 `reasonCode` 的 blocker（路径冲突、父链不完整、无权限等） | 引擎拒绝自动覆盖，保留人工裁决 | 按列表提示逐项处理；blocker 不会自行消失，也不会推进 `synced` 基线 |
 | 文档停在 `local_edit_pending`，同步不覆盖 | 本地正文被受控编辑（编辑器或经批准的 `app_command source.*`）且尚未写回 | 先「写回飞书」或「放弃修改」（用备份恢复），状态清除后恢复常规同步 |
 | 飞书请求间歇性失败后自愈 | 命中飞书限流（错误码 99991400） | 无需处理：客户端按 QPS 节流 + 指数退避自动恢复（`server/src/modules/lark-cli-client.ts`） |

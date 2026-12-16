@@ -62,13 +62,9 @@ export function quoteWindowsShellArguments(
 }
 import type { LarkCliNodeInfo, LarkCliConfig } from '../types/index.js';
 
-/**
- * 「lark-cli 未找到」的规范文案。getToolStatus（lark-cli-manager.ts）用
- * `未找到|未安装` 正则识别未安装状态并点亮前端「一键安装」面板——两处
- * 抛出点共享同一常量，防止文案漂移破坏该判定。
- */
+/** 仅 executable_missing 触发安装引导，不能从解析错误等文案推断。 */
 export const LARK_CLI_NOT_FOUND_MESSAGE =
-  '未找到 lark-cli。请安装 lark-cli，或在「设置」中填写它的可执行文件路径。';
+  '未找到 lark-cli。请在「设置 → 飞书认证」中安装，或检查 PATH。';
 
 /**
  * 判断可执行名是否为「裸命令名」（不含任何路径分隔符）。
@@ -84,6 +80,7 @@ export function isBareCommandName(executable: string): boolean {
 const execFileAsync = promisify(execFile);
 
 export type LarkCliErrorCode =
+  | 'executable_missing'
   | 'auth'
   | 'permission'
   | 'deleted'
@@ -143,6 +140,8 @@ export interface SlidesScreenshotOutput {
 
 export interface LarkCliAuthReadiness {
   ready: boolean;
+  /** 仅在版本探测明确找不到可执行文件时为 false，探测异常时可缺省。 */
+  larkCliInstalled?: boolean;
   error?: string;
   larkCliVersion?: string;
   currentScopes?: string[];
@@ -150,6 +149,14 @@ export interface LarkCliAuthReadiness {
   identity?: string;
   verified?: boolean;
   account?: { id: string; name?: string };
+}
+
+/** 同一次授权的请求快照和日常就绪检查共用别名规则。 */
+export function missingLarkScopes(required: readonly string[], granted: readonly string[]): string[] {
+  const current = new Set(granted);
+  return required.filter((scope) => !current.has(scope) && !SCOPE_ALIAS_GROUPS.some(
+    (group) => group.includes(scope) && group.some((alias) => current.has(alias)),
+  ));
 }
 
 /** A document reference accepted by Drive's batch metadata endpoint. */
@@ -369,6 +376,8 @@ export function getNodeRuntimeCandidateDirectories(
       path.join(homeDir, 'AppData', 'Roaming', 'npm'),
       path.join(homeDir, '.volta', 'bin'),
       path.join(homeDir, 'AppData', 'Local', 'pnpm'),
+      // npm install -g --prefix 在 Windows 将 .cmd 直接放在 prefix 下。
+      path.join(homeDir, '.npm-global'),
     ].filter(Boolean);
   }
 
@@ -1168,18 +1177,19 @@ export class LarkCliClient {
     // 语义与 --offset 一致（实测 page1 limit=3 + page2 offset=3 无重复）。
     // ndjson 每页上限 2000（json 格式仅 200）。
     //
-    // 真机坑二：lark-cli --output 有路径白名单（仅 cwd / /tmp / ~/files），
-    // macOS 的 os.tmpdir() 是 /var/folders/...（DARWIN_USER_TEMP_DIR）会被
-    // 「unsafe output path」拒绝。按可写性探测候选链落盘。
-    const outFile = resolveNdjsonArtifactPath();
+    // --output 只能使用相对路径。每页独立 cwd，避免 Windows 盘符、
+    // macOS 临时目录白名单与并发同名冲突，连同 CLI 生成的 manifest 一并清理。
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-sync-base-'));
+    const outputName = 'records.ndjson';
+    const outFile = path.join(cwd, outputName);
     try {
       const manifest = await this.execute([
         'base', '+record-list', '--base-token', options.baseToken,
         '--table-id', options.tableId,
         '--offset', String(options.offset),
         '--limit', String(Math.min(options.limit, 2000)),
-        '--format', 'ndjson', '--output', outFile,
-      ], 'base');
+        '--format', 'ndjson', '--output', outputName,
+      ], 'base', { cwd });
       // diting 2026-09 复核 Major：读取/解析失败绝不能静默退化为空页——
       // 翻页器会把空页当合法终点，md 落 0 记录且推进 synced 基线，
       // 违背「记录不完整绝不推进基线」契约（v0.3.34 根因正是容错解析把
@@ -1189,7 +1199,8 @@ export class LarkCliClient {
       // ③正常行 → 转换统一结构。
       let raw: string;
       try {
-        raw = fs.readFileSync(outFile, 'utf-8');
+        if (!fs.lstatSync(outFile).isFile()) throw new Error('输出不是普通文件');
+        raw = fs.readFileSync(outFile, 'utf-8').replace(/^\uFEFF/, '');
       } catch (error) {
         throw new LarkCliError(
           `ndjson artifact 读取失败（lark-cli 版本行为变化或落盘异常？）: ${outFile}: ${
@@ -1214,22 +1225,28 @@ export class LarkCliClient {
           );
         }
       }
-      const items = rows
-        .map((row) => {
-          if (!row || typeof row !== 'object') return null;
-          const record = row as Record<string, any>;
-          const { record_id: recordId, ...fields } = record;
-          return { record_id: recordId, fields };
-        })
-        .filter((item): item is { record_id: unknown; fields: Record<string, unknown> } => item !== null);
+      const items = rows.map((row, index) => {
+        if (!row || typeof row !== 'object' || !('record_id' in row)
+          || typeof row.record_id !== 'string' || !row.record_id.trim()) {
+          throw new LarkCliError(`ndjson artifact 第 ${index + 1} 条记录缺少 record_id`, 'parse', false);
+        }
+        const { record_id, ...fields } = row;
+        return { record_id, fields };
+      });
+      const expected = manifest?.records_count ?? manifest?.data?.records_count;
+      if (expected != null && Number(expected) !== items.length) {
+        throw new LarkCliError(`ndjson artifact 记录数不符：预期 ${expected}，实际 ${items.length}`, 'parse', false);
+      }
       const effectiveLimit = Math.min(options.limit, 2000);
       const hasMore = manifest?.has_more
         ?? manifest?.data?.has_more
         ?? manifest?.hasMore
+        ?? manifest?.data?.hasMore
         ?? (items.length >= effectiveLimit);
+      if (hasMore && !items.length) throw new LarkCliError('ndjson artifact 空页仍标记有后续记录', 'parse', false);
       return { items, has_more: hasMore };
     } finally {
-      fs.rmSync(outFile, { force: true });
+      fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 3 });
     }
   }
   /**
@@ -1246,14 +1263,27 @@ export class LarkCliClient {
     fileToken: string;
     outputDir: string;
   }): Promise<any> {
+    const target = resolveMediaOutputTarget(options.outputDir);
     return this.execute([
       'base', '+record-download-attachment',
       '--base-token', options.baseToken,
       '--table-id', options.tableId,
       '--record-id', options.recordId,
       '--file-token', options.fileToken,
-      '--output', options.outputDir,
-    ], 'base');
+      '--output', `./${target.outputName}/`,
+    ], 'base', { cwd: target.directory });
+  }
+
+  /** Wiki 中上传的 PowerPoint 是 Drive 文件，不能使用在线 Slides API。 */
+  async downloadDriveFile(fileToken: string, outputPath: string): Promise<void> {
+    const target = resolveMediaOutputTarget(outputPath);
+    await this.execute([
+      'drive', '+download', '--file-token', fileToken, '--as', 'user',
+      '--output', target.outputName, '--format', 'json',
+    ], 'drive', { cwd: target.directory, timeoutMs: 120_000 });
+    if (!fs.lstatSync(target.requestedPath).isFile() || !isPathInsideDirectory(target.directory, target.requestedPath)) {
+      throw new LarkCliError('Drive 下载结果不是预期的本地文件', 'parse', false);
+    }
   }
 
   /** List dashboards of a base (base +dashboard-list, raw response). */
@@ -1292,18 +1322,19 @@ export class LarkCliClient {
     // 版本，不能随 catch 丢失（2026-10 实测：未 config init 的机器上
     // getToolStatus 拿不到 larkCliVersion，前端无法显示已安装版本）。
     let larkCliVersion: string | undefined;
+    let larkCliInstalled: boolean | undefined;
     try {
       // 1. Check if lark-cli is installed
       const versionResult = await this.execute(['--version'], 'auth');
+      larkCliInstalled = true;
       larkCliVersion = typeof versionResult.data?.version === 'string'
         ? versionResult.data.version
         : undefined;
       if (!versionResult.ok) {
         return {
           ready: false,
-          // 包名必须是 @larksuite/cli：registry 上的 `lark-cli` 是无关的
-          // 0.1.0 占位包（见 lark-cli-manager.ts 的 2026-09 包名修正）。
-          error: 'lark-cli 未安装，请执行 npm install -g @larksuite/cli',
+          error: '无法读取 lark-cli 版本，请重新检测。',
+          larkCliInstalled,
           larkCliVersion,
         };
       }
@@ -1315,6 +1346,7 @@ export class LarkCliClient {
         return {
           ready: false,
           error: '未认证，请执行 lark-cli auth login',
+          larkCliInstalled,
           larkCliVersion,
         };
       }
@@ -1324,9 +1356,10 @@ export class LarkCliClient {
       const account = typeof user?.openId === 'string' && user.openId.trim()
         ? { id: user.openId, name: typeof user.userName === 'string' ? user.userName : undefined }
         : undefined;
-      const currentScopes: string[] = typeof user?.scope === 'string'
-        ? user.scope.split(/\s+/).filter(Boolean) : [];
-      const details = { larkCliVersion, identity, currentScopes, account, verified: user?.verified === true };
+      const rawScopes: unknown[] = Array.isArray(user?.scope) ? user.scope : [user?.scope];
+      const currentScopes = [...new Set(rawScopes.flatMap((value) =>
+        typeof value === 'string' ? value.split(/[\s,]+/).filter(Boolean) : []))];
+      const details = { larkCliInstalled, larkCliVersion, identity, currentScopes, account, verified: user?.verified === true };
       // --verify 失败时顶层 identity 可能回退为 bot，必须检查 user 本身。
       // 即使缓存 scope 完整，也不能把已撤销/过期或无法联网核验的凭据判为就绪。
       if (identity !== 'user' || user?.available !== true
@@ -1351,14 +1384,7 @@ export class LarkCliClient {
       //    组内任一命中即视为满足，避免对新名的误报阻断认证（2026-09 实测
       //    「缺少权限：docs:document:read」即旧授权只持旧名触发；2026-10 起
       //    默认需求集已不再要求该名，此兑底仅为手改配置/旧 token 兼容）。
-      const currentScopeSet = new Set(currentScopes);
-      const isScopeSatisfied = (scope: string): boolean => {
-        if (currentScopeSet.has(scope)) return true;
-        return SCOPE_ALIAS_GROUPS.some(
-          (group) => group.includes(scope) && group.some((alias) => currentScopeSet.has(alias)),
-        );
-      };
-      const missingScopes = this.config.requiredScopes.filter((s) => !isScopeSatisfied(s));
+      const missingScopes = missingLarkScopes(this.config.requiredScopes, currentScopes);
       if (missingScopes.length > 0) {
         return {
           ...details,
@@ -1378,11 +1404,15 @@ export class LarkCliClient {
       // 安装/配置类引导文案原样透传（不带「认证检查失败」前缀），让
       // 文案直接指向下一步动作（一键安装 / config init）而非重新认证；
       // 同时带回已拿到的版本，前端可显示「已安装 lark-cli x.y.z」。
-      const passthrough = message.startsWith('未找到 lark-cli')
+      const missing = error instanceof LarkCliError && error.code === 'executable_missing';
+      const passthrough = missing
         || message.startsWith('lark-cli 已安装但尚未完成初始配置');
       return {
         ready: false,
-        error: passthrough ? message : `认证检查失败：${message}`,
+        larkCliInstalled: larkCliInstalled ?? (missing ? false : undefined),
+        error: missing && larkCliInstalled
+          ? '读取版本后无法再次启动 lark-cli，请等待更新完成后重新检测。'
+          : passthrough ? message : `认证检查失败：${message}`,
         larkCliVersion,
       };
     }
@@ -1583,9 +1613,11 @@ export class LarkCliClient {
     // 裸命令名 = 解析阶段 PATH + 全部发现目录均已未命中（见
     // isBareCommandName 注释），在 spawn 前确定性失败，不依赖本地化错误文本。
     if (isBareCommandName(larkCliPath)) {
-      throw new LarkCliError(LARK_CLI_NOT_FOUND_MESSAGE, 'upstream', false);
+      throw new LarkCliError(LARK_CLI_NOT_FOUND_MESSAGE, 'executable_missing', false);
     }
 
+    // 仅本地重授权预检需要在账号过期时保留已有权限。联网核验仍严格处理退出码。
+    const localAuthSnapshot = args[0] === 'auth' && args[1] === 'status' && !args.includes('--verify');
     try {
       const { stdout, stderr } = await execFileAsync(
         quoteWindowsExecutablePath(larkCliPath),
@@ -1606,13 +1638,19 @@ export class LarkCliClient {
       );
 
       // Detect authentication errors
-      if (this.detectAuthError(stderr)) {
+      if (!localAuthSnapshot && this.detectAuthError(stderr)) {
         throw new LarkCliError('认证失效，请执行 lark-cli auth login', 'auth', false);
       }
 
       return this.parseJsonOutput(stdout);
     } catch (error: any) {
       if (error instanceof LarkCliError) throw error;
+      if (localAuthSnapshot && error?.stdout && !error.killed) {
+        try {
+          const snapshot = this.parseJsonOutput(error.stdout);
+          if (snapshot.data?.identities?.user && snapshot.data.identity) return snapshot;
+        } catch { /* 无可用的本地身份快照，继续按原始错误分类。 */ }
+      }
       // P0-Win 兜底：win32 shell:true 下 ENOENT 不会触发，cmd.exe 的
       // 「命令/路径未找到」只能靠文本识别（中文 Windows 为 GBK，可能乱码，
       // 故同时匹配中英文与「系统找不到路径/文件」变体）。裸命令名场景已被
@@ -1624,7 +1662,7 @@ export class LarkCliClient {
         || /不是内部或外部命令/.test(notFoundText)
         || /(?:系统找不到指定的(?:路径|文件)|the system cannot find the (?:path|file) specified)/i.test(notFoundText);
       if (error?.code === 'ENOENT' || isShellCommandNotFound) {
-        throw new LarkCliError(LARK_CLI_NOT_FOUND_MESSAGE, 'upstream', false);
+        throw new LarkCliError(LARK_CLI_NOT_FOUND_MESSAGE, 'executable_missing', false);
       }
       const errorStderr = typeof error?.stderr === 'string' ? clipForLog(error.stderr) : '';
       const errorStdout = typeof error?.stdout === 'string' ? clipForLog(error.stdout) : '';
@@ -2393,34 +2431,5 @@ export interface DriveTaskResult {
   message: string | null;
   /** 原始响应，仅诊断用途。 */
   raw: unknown;
-}
-
-/**
- * 为 lark-cli ndjson artifact 选择可写的输出文件路径。
- *
- * lark-cli --output 内置白名单：cwd / /tmp / ~/files（真机实测 macos
- * DARWIN_USER_TEMP_DIR 被拒「unsafe output path」）。按序探测可写性：
- * /tmp → ~/files → os.tmpdir()（Windows TEMP 大概率被 Win 版接受）→
- * cwd。全链失败退 os.tmpdir()，交由 lark-cli 校验错显式暴露（可诊断）。
- */
-function resolveNdjsonArtifactPath(): string {
-  const fileName = `feishu-sync-bitable-records-${process.pid}-${Date.now()}-${
-    Math.random().toString(36).slice(2, 8)
-  }.ndjson`;
-  const candidates = [
-    '/tmp',
-    path.join(os.homedir(), 'files'),
-    os.tmpdir(),
-    process.cwd(),
-  ];
-  for (const root of candidates) {
-    try {
-      fs.accessSync(root, fs.constants.W_OK);
-      return path.join(root, fileName);
-    } catch {
-      // 候选根不可写（或不存在），试下一个
-    }
-  }
-  return path.join(os.tmpdir(), fileName);
 }
 

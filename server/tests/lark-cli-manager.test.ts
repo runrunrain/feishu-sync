@@ -235,6 +235,52 @@ describe('parseLenientDeviceAuthJson', () => {
 // ---------------------------------------------------------------------------
 
 describe('installOrUpdateLarkCli', () => {
+  it('finds the Windows user prefix after a permission retry with a spaced path', async () => {
+    const homeDir = path.join(tmpRoot, 'Test User');
+    const prefix = path.join(homeDir, '.npm-global');
+    const shim = path.join(prefix, 'lark-cli.cmd');
+    const { client, configManager } = createManager();
+    const manager = new LarkCliManager(client, configManager, {
+      platform: 'win32', homeDir, env: { PATH: makeBinDir(true) },
+    });
+    setExecHandler((file, args) => {
+      if (args.includes('--prefix')) {
+        fs.mkdirSync(prefix, { recursive: true });
+        fs.writeFileSync(shim, '@echo off', { mode: 0o755 });
+        return { stdout: 'installed' };
+      }
+      if (args.includes('install')) return { error: new Error('EPERM') };
+      return file === `"${shim}"` ? { stdout: '1.0.97' } : { error: new Error('wrong shim') };
+    });
+    await expect(manager.installOrUpdateLarkCli()).resolves.toMatchObject({ ok: true, version: '1.0.97' });
+    expect(execFileMock.mock.calls[1][1]).toContain(`"${prefix}"`);
+  });
+
+  it('reports an empty-output timeout without repeating the failed command', async () => {
+    const { manager } = createManager({ binDir: makeBinDir(true) });
+    setExecHandler(() => ({ error: Object.assign(new Error('Command failed: npm install'), {
+      killed: true, signal: 'SIGTERM', code: null, stdout: '', stderr: '',
+    }) }));
+    const result = await manager.installOrUpdateLarkCli();
+    expect(result.error).toContain('超时（5 分钟）');
+    expect(result.error).toContain('SIGTERM');
+    expect(result.error).toContain('_logs');
+    expect(result.error).not.toContain('Command failed');
+    expect(result.output).toBe('Command failed: npm install');
+  });
+
+  it('reports the actual exit code and stderr of the mirror retry once', async () => {
+    const { manager } = createManager({ binDir: makeBinDir(true) });
+    setExecHandler((_file, args) => {
+      const stderr = args.some((s) => s.includes('registry=')) ? 'npm error EBUSY' : 'ENOTFOUND';
+      return { error: Object.assign(new Error('Command failed\n' + stderr), { code: 17, stderr }) };
+    });
+    const result = await manager.installOrUpdateLarkCli();
+    expect(result.error).toContain('退出码 17');
+    expect(result.error).toContain('镜像');
+    expect(result.output).toBe('npm error EBUSY');
+  });
+
   it('E2BIG 回归：fnm multishells 累积海量目录时 env PATH 受限且以 npm 目录开头', async () => {
     // 2026-09 实测事故：重度用户机器上 fnm_multishells 累积 15 万个目录，
     // 全量拼入 PATH → spawn E2BIG，npm 更新永远失败。
@@ -396,6 +442,83 @@ describe('installOrUpdateLarkCli', () => {
 // ---------------------------------------------------------------------------
 
 describe('device auth flow', () => {
+  it('requests file downloads only on explicit consent and verifies the grant after login', async () => {
+    const { manager, client } = createManager();
+    setExecHandler((_file, args) => ({ stdout: args.includes('--no-wait') ? DEVICE_AUTH_JSON : AUTH_COMPLETE_JSON }));
+    const app = buildApp(manager);
+    const request = (includeFileDownload: unknown) => app.request('/api/feishu/auth/device/start', {
+      method: 'POST', body: JSON.stringify({ includeFileDownload, includeOptionalScopes: true }),
+    });
+    expect((await request('true')).status).toBe(400);
+    const plain = await (await request(false)).json() as { requestedScopes: string[]; deviceCode: string };
+    expect(plain.requestedScopes).not.toContain('drive:file:download');
+    await manager.cancelDeviceAuth(plain.deviceCode);
+    const session = await (await request(true)).json() as { requestedScopes: string[]; deviceCode: string };
+    expect(session.requestedScopes).toEqual([...plain.requestedScopes, 'drive:file:download']);
+    client.checkAuthReady.mockResolvedValue({
+      ready: true, verified: true, account: { id: 'ou-new' }, currentScopes: plain.requestedScopes,
+    });
+    expect(await manager.completeDeviceAuth(session.deviceCode)).toMatchObject({
+      ready: false, missingScopes: ['drive:file:download'],
+    });
+  });
+
+  it('keeps enabled screenshot access when a stale grant fails and reports partial consent', async () => {
+    const { manager, client } = createManager({
+      platform: 'win32',
+      authReadiness: { ready: false, account: { id: 'ou-new' }, currentScopes: ['legacy:read', 'docx:document:write_only'] },
+      config: { sync: { slidesScreenshot: { enabled: true } } },
+    });
+    setExecHandler((_file, args) => {
+      if (args.includes('--device-code')) return {
+        stdout: '{"warning":"upgrade"}', stderr: '{"event":"progress"}\n' + AUTH_COMPLETE_JSON,
+      };
+      if (args.at(-1)?.includes('legacy:read')) return { stderr: 'invalid or malformed scopes' };
+      return { stdout: DEVICE_AUTH_JSON };
+    });
+    const session = await manager.startDeviceAuth('reauthorize', { includeOptionalScopes: true });
+    expect(session.skippedScopes).toEqual(['legacy:read']);
+    expect(session.requestedScopes).toEqual([
+      'wiki:node:retrieve', 'offline_access', 'docx:document:write_only', 'slides:presentation:screenshot',
+    ]);
+    expect(execFileMock.mock.calls[1][1].at(-1)).toBe(`"${session.requestedScopes.join(' ')}"`);
+    client.checkAuthReady.mockResolvedValue({
+      ready: true, verified: true, account: { id: 'ou-new' },
+      currentScopes: ['wiki:node:retrieve', 'offline_access', 'docx:document:write_only'],
+    });
+    expect(await manager.completeDeviceAuth(session.deviceCode)).toMatchObject({
+      ready: true, missingAdditionalScopes: ['legacy:read', 'slides:presentation:screenshot'],
+    });
+  });
+
+  it.each([
+    { scopeSet: 'read' as const, missing: 'offline_access' },
+    { scopeSet: 'write' as const, missing: 'docx:document:write_only' },
+  ])('checks the original $scopeSet request even if the latest status is ready', async ({ scopeSet, missing }) => {
+    const { manager, client } = createManager();
+    setExecHandler((_file, args) => ({ stdout: args.includes('--no-wait') ? DEVICE_AUTH_JSON : AUTH_COMPLETE_JSON }));
+    const session = await manager.startDeviceAuth('reauthorize', { scopeSet });
+    client.checkAuthReady.mockResolvedValue({
+      ready: true, verified: true, account: { id: 'ou-new' },
+      currentScopes: session.requestedScopes.filter((scope) => scope !== missing),
+    });
+    expect(await manager.completeDeviceAuth(session.deviceCode)).toMatchObject({
+      ready: false, missingScopes: [missing], error: expect.stringContaining(missing),
+    });
+  });
+
+  it('rejects accidental account changes during reauthorization', async () => {
+    const { manager, client } = createManager({ authReadiness: { ready: false, account: { id: 'ou-old' } } });
+    setExecHandler((_file, args) => ({ stdout: args.includes('--no-wait') ? DEVICE_AUTH_JSON : AUTH_COMPLETE_JSON }));
+    const session = await manager.startDeviceAuth();
+    client.checkAuthReady.mockResolvedValue({
+      ready: true, verified: true, account: { id: 'ou-new' }, currentScopes: session.requestedScopes,
+    });
+    expect(await manager.completeDeviceAuth(session.deviceCode)).toMatchObject({
+      ok: false, ready: false, error: expect.stringContaining('不同账号'),
+    });
+  });
+
   it('reauthenticates an expired account and confirms the same account online', async () => {
     const { manager, client } = createManager({ authReadiness: {
       ready: false, verified: false, account: { id: 'ou-new', name: '当前账号' },
@@ -406,7 +529,7 @@ describe('device auth flow', () => {
     expect(session).toMatchObject({ mode: 'reauthorize', previousAccount: { id: 'ou-new' },
       requestedScopes: ['im:chat:read', 'wiki:node:retrieve', 'offline_access'] });
     expect(client.checkAuthReady).toHaveBeenLastCalledWith({ verify: false });
-    client.checkAuthReady.mockResolvedValue({ ready: true, verified: true, account: { id: 'ou-new', name: '当前账号' } });
+    client.checkAuthReady.mockResolvedValue({ ready: true, verified: true, account: { id: 'ou-new', name: '当前账号' }, currentScopes: session.requestedScopes });
     expect(await manager.completeDeviceAuth(session.deviceCode)).toMatchObject({
       ok: true, ready: true, verified: true, account: { id: 'ou-new' },
     });
@@ -462,7 +585,7 @@ describe('device auth flow', () => {
     const session = await manager.startDeviceAuth('switch_account');
     expect(session).toMatchObject({ mode: 'switch_account', previousAccount: { id: 'ou-old' }, requestedScopes: ['wiki:node:retrieve', 'offline_access'] });
     expect(execFileMock.mock.calls[0][1].at(-1)).not.toContain('im:message');
-    client.checkAuthReady.mockResolvedValue({ ready: true, verified: true, account: { id: 'ou-new' } });
+    client.checkAuthReady.mockResolvedValue({ ready: true, verified: true, account: { id: 'ou-new' }, currentScopes: session.requestedScopes });
     expect(await manager.completeDeviceAuth('dc-123')).toMatchObject({ ok: true, ready: true, account: { id: 'ou-new' } });
     expect(client.checkAuthReady).toHaveBeenLastCalledWith({ verify: true });
   });
@@ -769,7 +892,7 @@ describe('device auth flow', () => {
     client.checkAuthReady.mockResolvedValue({
       ready: true, verified: true, account: { id: 'ou-new', name: '新账号' },
       larkCliVersion: 'lark-cli/2.3.4',
-      currentScopes: ['wiki:node:retrieve'],
+      currentScopes: ['wiki:node:retrieve', 'offline_access'],
       missingScopes: [],
     });
     const result = await manager.completeDeviceAuth('dc-123');
@@ -933,6 +1056,14 @@ describe('feishu lark-cli routes', () => {
       npmAvailable: true,
       npmPath: '/usr/local/bin/npm',
     });
+  });
+
+  it('returns only npm metadata without running another auth probe', async () => {
+    const getToolStatus = vi.fn();
+    const app = buildApp({ getToolStatus, getNpmStatus: async () => ({ npmAvailable: true }) });
+    const response = await app.request('/api/feishu/lark-cli/status?npmOnly=1');
+    expect(await response.json()).toEqual({ npmAvailable: true });
+    expect(getToolStatus).not.toHaveBeenCalled();
   });
 
   it('POST /api/feishu/lark-cli/install surfaces npm_not_found as 200 environment state', async () => {

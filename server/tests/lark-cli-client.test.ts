@@ -471,15 +471,78 @@ describe('quoteWindowsShellArguments — Win cmd 元字符参数引号包裹', (
 });
 
 describe('LarkCliClient.listBaseRecords — ndjson artifact 通道（v0.3.34 真机修复）', () => {
+  it('uses relative CLI outputs in independent child working directories, including attachments and Drive', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu output test '));
+    const shim = path.join(dir, 'lark-cli.cmd');
+    const script = path.join(dir, 'fake-cli.cjs');
+    const client = new LarkCliClient({ requiredScopes: [], larkCliPath: shim, timeout: 10000 });
+    try {
+      fs.writeFileSync(script, `
+        const fs = require('node:fs'), path = require('node:path');
+        const args = process.argv.slice(2);
+        const output = args[args.indexOf('--output') + 1];
+        if (path.isAbsolute(output) || output.includes('..')) throw new Error('unsafe output path');
+        if (args[1] === '+record-list') {
+          const offset = args[args.indexOf('--offset') + 1];
+          fs.writeFileSync(output, JSON.stringify({record_id:'rec' + offset, cwd:process.cwd()}));
+          fs.writeFileSync(output + '.manifest.json', '{}');
+          console.log(JSON.stringify({ok:true, records_count:1, has_more:false}));
+        } else {
+          if (args[1] === '+download' && args[args.indexOf('--as') + 1] !== 'user') throw new Error('identity');
+          const saved = args[1] === '+download' ? output : path.join(output, 'attachment.txt');
+          fs.writeFileSync(saved, 'fixture');
+          console.log(JSON.stringify({ok:true, data:{saved_path:saved}}));
+        }
+      `);
+      fs.writeFileSync(shim, process.platform === 'win32'
+        ? `@"${process.execPath}" "${script}" %*\r\n`
+        : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+      const original = process.cwd();
+      const pages = await Promise.all([0, 1].map((offset) =>
+        client.listBaseRecords({ baseToken: 'b', tableId: 't', offset, limit: 1 })));
+      expect(pages.map((p) => p.items[0].record_id)).toEqual(['rec0', 'rec1']);
+      const directories = pages.map((p) => p.items[0].fields.cwd);
+      expect(new Set(directories).size).toBe(2);
+      for (const cwd of directories) expect(fs.existsSync(cwd)).toBe(false);
+      const outputDir = path.join(dir, '.dl-0-test');
+      fs.mkdirSync(outputDir);
+      await client.downloadBaseAttachment({ baseToken: 'b', tableId: 't', recordId: 'r', fileToken: 'f', outputDir });
+      expect(fs.existsSync(path.join(outputDir, 'attachment.txt'))).toBe(true);
+      await client.downloadDriveFile('f', path.join(dir, 'presentation.pptx'));
+      expect(fs.existsSync(path.join(dir, 'presentation.pptx'))).toBe(true);
+      expect(process.cwd()).toBe(original);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  it.each([
+    ['{}', 1, false, 'record_id'],
+    ['{"record_id":"rec1"}', 2, false, '记录数不符'],
+    ['', 0, true, '空页'],
+  ] as const)('rejects incomplete artifacts and cleans up on failure (%s)', async (row, count, more, message) => {
+    const client = createClient();
+    let directory = '';
+    (client as any).execute = async (args: string[], _api: string, { cwd }: { cwd: string }) => {
+      directory = cwd;
+      fs.writeFileSync(path.join(cwd, args[args.indexOf('--output') + 1]), row);
+      return { data: { records_count: count, has_more: more } };
+    };
+    await expect(client.listBaseRecords({ baseToken: 'b', tableId: 't', offset: 0, limit: 2 })).rejects.toThrow(message);
+    expect(fs.existsSync(directory)).toBe(false);
+  });
+
   it('converts ndjson rows to {record_id, fields} and hoists manifest has_more', async () => {
     const client = createClient();
     let writtenFile = '';
     const capturedArgs: string[] = [];
-    (client as any).execute = async (args: string[], apiType: string) => {
+    (client as any).execute = async (args: string[], apiType: string, { cwd }: { cwd: string }) => {
       capturedArgs.push(...args);
       expect(apiType).toBe('base');
       const outputIdx = args.indexOf('--output');
-      writtenFile = args[outputIdx + 1];
+      expect(args[outputIdx + 1]).toBe('records.ndjson');
+      expect(path.isAbsolute(cwd)).toBe(true);
+      writtenFile = path.join(cwd, args[outputIdx + 1]);
       // 模拟 lark-cli：写 ndjson artifact，stdout 返回 manifest（顶层 has_more）
       fs.writeFileSync(writtenFile, [
         JSON.stringify({ record_id: 'rec1', 名称: '甲', is_enabled: true }),
@@ -504,7 +567,7 @@ describe('LarkCliClient.listBaseRecords — ndjson artifact 通道（v0.3.34 真
     ]);
     expect(result.has_more).toBe(true);
     // 临时 artifact 已清理
-    expect(fs.existsSync(writtenFile)).toBe(false);
+    expect(fs.existsSync(path.dirname(writtenFile))).toBe(false);
   });
 
   it('hard-fails on unreadable or corrupt ndjson artifact, accepts legal empty file (diting Major)', async () => {
@@ -516,9 +579,9 @@ describe('LarkCliClient.listBaseRecords — ndjson artifact 通道（v0.3.34 真
     })).rejects.toThrow(/ndjson artifact 读取失败/);
 
     // 场景 2：artifact 半截写入（行级 JSON 损坏）→ 硬抛，不静默空页
-    (client as any).execute = async (args: string[]) => {
+    (client as any).execute = async (args: string[], _api: string, { cwd }: { cwd: string }) => {
       const outputIdx = args.indexOf('--output');
-      fs.writeFileSync(args[outputIdx + 1],
+      fs.writeFileSync(path.join(cwd, args[outputIdx + 1]),
         JSON.stringify({ record_id: 'rec1', v: 1 }) + '\n{broken json\n', 'utf-8');
       return { ok: true, data: {}, has_more: false };
     };
@@ -527,9 +590,9 @@ describe('LarkCliClient.listBaseRecords — ndjson artifact 通道（v0.3.34 真
     })).rejects.toThrow(/行解析失败/);
 
     // 场景 3：合法空文件（0 字节）→ 空页而非报错（兼容服务端怪异态）
-    (client as any).execute = async (args: string[]) => {
+    (client as any).execute = async (args: string[], _api: string, { cwd }: { cwd: string }) => {
       const outputIdx = args.indexOf('--output');
-      fs.writeFileSync(args[outputIdx + 1], '', 'utf-8');
+      fs.writeFileSync(path.join(cwd, args[outputIdx + 1]), '', 'utf-8');
       return { ok: true, data: {}, has_more: false };
     };
     const empty = await client.listBaseRecords({
@@ -542,9 +605,11 @@ describe('LarkCliClient.listBaseRecords — ndjson artifact 通道（v0.3.34 真
   it('falls back to items>=limit when manifest omits has_more, and caps limit at 2000', async () => {
     const client = createClient();
     let writtenFile = '';
-    (client as any).execute = async (args: string[]) => {
+    (client as any).execute = async (args: string[], _api: string, { cwd }: { cwd: string }) => {
       const outputIdx = args.indexOf('--output');
-      writtenFile = args[outputIdx + 1];
+      expect(args[outputIdx + 1]).toBe('records.ndjson');
+      expect(path.isAbsolute(cwd)).toBe(true);
+      writtenFile = path.join(cwd, args[outputIdx + 1]);
       const limitIdx = args.indexOf('--limit');
       const limit = Number(args[limitIdx + 1]);
       fs.writeFileSync(
@@ -569,7 +634,7 @@ describe('LarkCliClient.listBaseRecords — ndjson artifact 通道（v0.3.34 真
     });
     expect(page.items.length).toBe(3);
     expect(page.has_more).toBe(true);
-    expect(fs.existsSync(writtenFile)).toBe(false);
+    expect(fs.existsSync(path.dirname(writtenFile))).toBe(false);
   });
 });
 

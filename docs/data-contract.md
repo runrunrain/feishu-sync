@@ -56,7 +56,7 @@
 | `feishuWrite` | `enabled: false` | 飞书写回（增量授权 `docx:document:write_only`） |
 | `feishuPublish` | `enabled: false` | 标准库反向发布，见 [feishu-publish.md](./feishu-publish.md) |
 | `sync` | `slidesScreenshot.enabled: false`、`whiteboardExport.enabled: true` | 白板旁路导出失败只告警，md 唯一引用仍是 PNG 预览 |
-| 顶层 | `pollIntervalMinutes` 30、`requiredScopes` 9 项 | `RETIRED_REQUEST_SCOPES`（`docs:document:read`）加载时剔除 |
+| 顶层 | `pollIntervalMinutes` 30、`requiredScopes` 至少含 9 项同步权限 | 加载和更新时去重、剔除 `RETIRED_REQUEST_SCOPES`（含 `docs:document:read`），保留自定义项并补齐 `DEFAULT_REQUIRED_SCOPES`。截图和写回不属于默认权限 |
 
 `cli.*`/`llm.*` 密钥面/`agent.workspaces`/`feishuWrite` 只接受 desktop token 修改，CLI 主体提交的 `PUT /api/config` 会丢弃这些字段。改变原始库、标准库或运行资源根也必须对已有 Workspace 做反向交叉校验，不能只在最初登记时检查。字段总表见 README「配置说明」。
 
@@ -107,6 +107,8 @@ feishu_sync:
 ```
 
 - 兼容 3 种历史格式：`legacy_html_zh` / `blockquote` / `bold_kv`。
+- 上传的 PowerPoint 仅在云端类型为 `file` 且标题以 `.pptx` 结尾时识别。文件头和 `documents.obj_type` 写入 `pptx`，Drive 元数据查询使用 `file`。在线演示文稿继续使用 `slides`。旧库在启动时事务性扩展 CHECK 约束，保留原有文档、子表和索引。
+- `pptx` 正文按演示顺序提取各页文本，链接到同目录下的 `attachments/presentation-<SHA256>.pptx`。原件与正文共同提交，缺失、损坏、加密或解析失败时不更新同步基线。再次检测确认文件可用后，旧版因 `unsupported_type` 挂起的 PPTX 恢复正常变更判定。
 - 改 header 字段必须同步两端，并保证 round-trip（`server/tests/sync-engine.test.ts` (d) 项用例是守护）。
 - 手工放进 `_custom/` 的带 `feishu_sync` 头文件由全量重建兜底纳管：`IndexScanner.reconcileCustomFolders`（注册含 md 的一级子目录，`ScanPolicy` 保留目录除外；`_custom/` 根散档不纳管）+ `LocalMapStore.backfillCustomFolders`（按 `local_rel_path` 最长前缀回填，候选行须 watched_root 为空）。
 

@@ -313,7 +313,7 @@ export type SyncState =
 export interface CloudNodeObservation {
   objToken: string;
   wikiNodeToken: string;
-  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'unknown';
+  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
   /**
    * P2-S8（设计 §4.3/U50）：normalizeObjType 折叠为 'unknown' 之前的原始
    * 云端 obj_type（mindnote/file 等）。仅折叠路径携带——已支持类型与
@@ -339,7 +339,7 @@ export interface CloudNodeObservation {
 export interface DocumentRecord {
   objToken: string;
   wikiNodeToken: string | null;
-  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'unknown';
+  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
   title: string;
   localMdPath: string;
   lastSyncedModifyTime: string;
@@ -466,7 +466,7 @@ export interface ChangedDocument {
   localDeleted?: boolean;
   xlsxMissing?: boolean;
   objToken: string;
-  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'unknown';
+  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
   title: string;
   changeType: 'modified' | 'added' | 'deleted';
   cloudModifiedTime: string;
@@ -616,7 +616,7 @@ export interface FeishuPendingItem {
 export interface PlannedSyncDocument {
   objToken: string;
   title: string;
-  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'unknown';
+  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
   changeType: 'modified' | 'added' | 'deleted';
   action: 'create' | 'replace' | 'blocked' | 'move';
   localMdPath: string | null;
@@ -752,7 +752,7 @@ export interface MappingNode {
   obj_token: string;
   wiki_node_token: string | null;
   space_id: string | null;
-  obj_type: 'docx' | 'sheet' | 'slides' | 'bitable' | 'unknown';
+  obj_type: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
   title: string;
   /**
    * Portable POSIX path relative to knowledge_base_root.

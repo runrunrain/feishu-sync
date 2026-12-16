@@ -29,6 +29,8 @@ import { describe, it, expect } from 'vitest';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
+import JSZip from 'jszip';
+import { LarkCliError } from '../src/modules/lark-cli-client.js';
 import { SyncEngine } from '../src/modules/sync-engine.js';
 import { IndexScanner } from '../src/modules/index-scanner.js';
 import { ChangeDetector } from '../src/modules/change-detector.js';
@@ -39,7 +41,7 @@ import type { ChangedDocument, DocumentRecord } from '../src/types/index.js';
 // mirror their shapes here so the typed cast below stays compile-checked.
 interface HeaderMetaLike {
   objToken: string;
-  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'unknown';
+  objType: DocumentRecord['objType'];
   wikiNodeToken: string | null;
   spaceId: string | null;
   originalLink: string | null;
@@ -877,6 +879,56 @@ describe('SyncEngine — bitable pipeline', () => {
     // mindnote / file / 其他仍折叠 unknown（不支持导出的类型保持原行为）
     expect(normalize('mindnote')).toBe('unknown');
     expect(normalize('file')).toBe('unknown');
+  });
+});
+
+describe('SyncEngine uploaded PPTX', () => {
+  it.each(['valid', 'corrupt', 'denied', 'missing-scope', 'missing-slide'])('commits original + ordered text only on success (%s)', async (mode) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-pptx-'));
+    const kb = path.join(root, 'kb');
+    const md = path.join(kb, '演示.pptx.md');
+    const zip = new JSZip();
+    zip.file('[Content_Types].xml', '<Types><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>');
+    zip.file('ppt/presentation.xml', '<presentation xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sldIdLst><sldId id="300" r:id="b"/><sldId id="301" r:id="a"/></sldIdLst></presentation>');
+    zip.file('ppt/_rels/presentation.xml.rels', '<Relationships><Relationship Id="a" Type="rel/slide" Target="slides/slide1.xml"/><Relationship Id="b" Type="rel/slide" Target="slides/slide2.xml"/></Relationships>');
+    if (mode !== 'missing-slide') zip.file('ppt/slides/slide1.xml', '<sld/>');
+    zip.file('ppt/slides/slide2.xml', '<sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>正文</a:t></a:r><a:r><a:t>甲&amp;乙</a:t></a:r></a:p></sld>');
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+    const store = new BitablePipelineStore();
+    const engine = new SyncEngine({
+      localMapStore: store,
+      config: { knowledgeBaseRoot: kb, operationManifestDir: path.join(root, 'ops'), watchedRoots: [], watchedRootUrls: [] },
+      larkCliClient: {
+        async downloadDriveFile(_token: string, file: string) {
+          if (mode === 'denied') throw new LarkCliError('denied', 'permission', false);
+          if (mode === 'missing-scope') throw new LarkCliError('missing_scope', 'missing_scope', false);
+          fs.writeFileSync(file, mode === 'corrupt' ? 'not a powerpoint' : bytes);
+        },
+      },
+    } as any);
+    try {
+      const result = await engine.syncDocuments([{
+        objToken: 'upload', objType: 'pptx', title: '演示.pptx', changeType: 'added',
+        cloudModifiedTime: '2026-10-08T10:00:00.000Z', localSyncedTime: null, localMdPath: md, observedObjEditTime: 100,
+      }], { apply: true, confirmation: 'APPLY', enableLLM: true, fullSync: false });
+      if (mode !== 'valid') {
+        expect(result.success).toBe(false);
+        expect(result.failedDocuments[0].error).toContain(mode === 'denied' ? '无权限' : 'PPTX');
+        if (mode === 'missing-scope') expect(result.failedDocuments[0].error).toContain('授权云空间文件下载');
+        expect(fs.existsSync(md)).toBe(false);
+        expect(store.markSyncedCalls).toHaveLength(0);
+        return;
+      }
+      expect(result.failedDocuments).toEqual([]);
+      const text = fs.readFileSync(md, 'utf8');
+      expect(scanner.parseMetadata(text)?.obj_type).toBe('pptx');
+      expect(text).toMatch(/第 1 页\s+正文甲&乙\s+## 第 2 页\s+本页无可提取文字/);
+      const original = text.match(/\((attachments\/presentation-\w+\.pptx)\)/)![1];
+      expect(fs.readFileSync(path.join(kb, original))).toEqual(bytes);
+      expect(store.markSyncedCalls).toHaveLength(1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

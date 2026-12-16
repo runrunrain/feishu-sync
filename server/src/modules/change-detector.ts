@@ -81,6 +81,15 @@ import type {
   DocumentRecord,
 } from '../types/index.js';
 
+// Wiki 与 Drive 都用 file 表示上传的文件。只有扩展名明确的 PowerPoint
+// 才进入原件下载通道，在线 slides 和其它未知对象仍走各自的处理路径。
+function classifyUpload(node: CloudNodeObservation): CloudNodeObservation {
+  if (node.objType === 'unknown' && node.cloudObjType === 'file' && /\.pptx$/i.test(node.title.trim())) {
+    return { ...node, objType: 'pptx', cloudObjType: undefined };
+  }
+  return node;
+}
+
 /**
  * Lightweight result of +node-list (no obj_edit_time; situation B).
  * Fields validated by P0-Q1 实测 against lark-cli 1.0.53.
@@ -533,7 +542,7 @@ export class ChangeDetector {
       // machine. watchedRootId/watchedRootUrl are null for custom docs;
       // recordCloudObservation's COALESCE conflict clause preserves the
       // existing (NULL) values and never touches custom_folder_id.
-      const observation: CloudNodeObservation = {
+      const observation = classifyUpload({
         objToken: doc.objToken,
         wikiNodeToken: doc.wikiNodeToken ?? '',
         objType: cloudObjType,
@@ -546,7 +555,7 @@ export class ChangeDetector {
         observedObjEditTime: cloudEditTime,
         hasChild: doc.hasChild ?? false,
         observationStatus: cloudEditTime == null ? 'unavailable' : 'available',
-      };
+      });
 
       let updatedRecord: DocumentRecord;
       try {
@@ -1005,7 +1014,7 @@ export class ChangeDetector {
       observationsByToken.get(record.objToken) ?? {
         wikiNodeToken: record.wikiNodeToken ?? '',
         objToken: record.objToken,
-        objType: this.normalizeObjType(record.objType),
+        objType: record.objType,
         title: record.title,
         spaceId: record.spaceId ?? spaceId,
         parentNodeToken: record.parentNodeToken ?? null,
@@ -1110,6 +1119,7 @@ export class ChangeDetector {
   }
 
   private toDriveMetaDocType(objType: DocumentRecord['objType']): string | null {
+    if (objType === 'pptx') return 'file';
     return ['doc', 'docx', 'sheet', 'bitable', 'mindnote', 'file', 'wiki', 'folder', 'slides']
       .includes(objType)
       ? objType
@@ -1408,7 +1418,7 @@ export class ChangeDetector {
         hasChild: node.has_child,
         observationStatus: node.obj_edit_time == null ? 'unavailable' : 'available',
       };
-    });
+    }).map(classifyUpload);
     const parentChains = await this.projectParentChains(
       observations,
       rootToken,

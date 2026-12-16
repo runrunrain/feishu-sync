@@ -1266,6 +1266,7 @@ export class ConfigManager {
     const updatedConfig: Config = {
       ...currentConfig,
       ...partial,
+      requiredScopes: this.migrateRequiredScopes(partial.requiredScopes ?? currentConfig.requiredScopes).scopes,
       watchedRoots,
       watchedRootUrls: getEnabledWatchedRootUrls({ watchedRoots }),
       llm: partial.llm
@@ -1591,15 +1592,17 @@ export class ConfigManager {
     return migrated ? { ...config, _migrated: true } : config;
   }
 
-  /**
-   * Scope 退役迁移（2026-10）：从存量列表剔除已在上游失效的 scope 名
-   * （docs:document:read —— 曾由 2026-09 additive 迁移写入，现会使
-   * `auth login --scope` 整单被拒）。返回是否发生变化供迁移写回判定。
-   */
+  /** 老配置可能只有部分同步权限。发起授权和联网校验都用补齐后的最小读权限集。 */
   private migrateRequiredScopes(scopes: string[]): { scopes: string[]; changed: boolean } {
     const retired = new Set(RETIRED_REQUEST_SCOPES);
-    const kept = scopes.filter((s) => !retired.has(s));
-    return { scopes: kept, changed: kept.length !== scopes.length };
+    const saved = Array.isArray(scopes) ? scopes : [];
+    const kept = saved.filter((s) => typeof s === 'string').map((s) => s.trim())
+      .filter((s) => s && !retired.has(s));
+    const normalized = [...new Set([...kept, ...DEFAULT_REQUIRED_SCOPES])];
+    return {
+      scopes: normalized,
+      changed: normalized.length !== saved.length || normalized.some((s, i) => s !== saved[i]),
+    };
   }
 
   /**

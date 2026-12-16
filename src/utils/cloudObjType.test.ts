@@ -16,7 +16,7 @@ describe('unsupportedCloudTypeHint', () => {
   });
 
   it('file → 设计文案（云空间文件暂不支持）', () => {
-    expect(unsupportedCloudTypeHint('file')).toBe('云空间文件暂不支持同步');
+    expect(unsupportedCloudTypeHint('file')).toBe('上传的云空间文件目前仅支持 .pptx');
   });
 
   it('其他真实类型与空值 → null（无专属文案，不额外渲染）', () => {
@@ -32,7 +32,7 @@ describe('unsupportedCloudTypeText', () => {
     expect(unsupportedCloudTypeText('mindnote'))
       .toBe('不支持同步的类型：mindnote（思维笔记暂不支持同步，可在飞书中导出为文档后纳入）');
     expect(unsupportedCloudTypeText('file'))
-      .toBe('不支持同步的类型：file（云空间文件暂不支持同步）');
+      .toBe('不支持同步的类型：file（上传的云空间文件目前仅支持 .pptx）');
   });
 
   it('无专属提示的类型回退通用文案', () => {

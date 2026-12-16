@@ -795,6 +795,43 @@ describe('LocalMapStore.pruneMissingLocalDocs — 手动删除残留清理', () 
 // DROP/RENAME + 索引重建）。
 // =========================================================================
 describe('LocalMapStore bitable obj_type CHECK migration', () => {
+  it('upgrades a bitable-capable DB without cascading sheet rows and releases only supported pending uploads', () => {
+    const dbPath = createDatabasePath();
+    const probe = new LocalMapStore(dbPath);
+    const ddl = (probe as any).getCreateTablesDDL();
+    probe.close();
+    const db = new Database(dbPath);
+    db.exec(ddl.replace("'bitable', 'pptx'", "'bitable'"));
+    db.exec(`
+      INSERT INTO documents (obj_token, obj_type, title, local_md_path, last_synced_modify_time, last_synced_at)
+        VALUES ('oldSheet', 'sheet', '表', 'sheet.md', '', '');
+      INSERT INTO sheet_sheets (sheet_obj_token, sheet_id, sheet_title, local_csv_path)
+        VALUES ('oldSheet', 'id', '子表', 'a.csv');
+    `);
+    db.close();
+    const store = new LocalMapStore(dbPath);
+    store.initialize();
+    try {
+      expect(store.getSheetSheets('oldSheet')).toHaveLength(1);
+      const observation = {
+        objToken: 'upload', wikiNodeToken: 'n', title: '文件.pptx', spaceId: 's', parentNodeToken: null,
+        watchedRootId: 'root', watchedRootUrl: null, observedObjEditTime: 100, hasChild: false,
+        observationStatus: 'available' as const, lastSeenAt: new Date().toISOString(),
+      };
+      store.recordCloudObservation({ ...observation, objType: 'unknown' });
+      store.recordFeishuPending({ objToken: 'upload', watchedRootId: 'root', title: observation.title,
+        reasonCode: 'unsupported_type', error: '不支持', suggestedResolution: '', repairAction: 'enable_export_adapter' });
+      expect(store.recordCloudObservation({ ...observation, objType: 'unknown' }).syncState).toBe('feishu_pending');
+      expect(store.recordCloudObservation({ ...observation, objType: 'pptx' }).syncState).toBe('pending_added');
+      expect(store.listFeishuPending()).toHaveLength(0);
+      store.recordFeishuPending({ objToken: 'upload', watchedRootId: 'root', title: observation.title,
+        reasonCode: 'permission_denied', error: '无权限', suggestedResolution: '', repairAction: 'grant_access' });
+      expect(store.recordCloudObservation({ ...observation, objType: 'pptx' }).syncState).toBe('feishu_pending');
+    } finally {
+      store.close();
+    }
+  });
+
   it('fresh database accepts bitable rows and the DDL carries the widened CHECK', () => {
     const dbPath = createDatabasePath();
     const store = new LocalMapStore(dbPath);

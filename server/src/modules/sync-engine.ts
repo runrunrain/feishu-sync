@@ -74,6 +74,7 @@ import {
   type BitableExportResult,
 } from './bitable-exporter.js';
 import { adaptSlidesXmlToMarkdown } from './slides-xml-adapter.js';
+import { stagePptx } from './pptx-source.js';
 import { LarkCliError } from './lark-cli-client.js';
 // P1-S5（设计 §3.1）：同步侧截图只在可选读 scope 已授权时才调用；scope
 // 清单来自 lark-cli-manager 的注册表（无循环依赖：manager 不回依赖本模块）。
@@ -149,7 +150,7 @@ interface FetchedDocument {
  */
 interface HeaderMeta {
   objToken: string;
-  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'unknown';
+  objType: 'docx' | 'sheet' | 'slides' | 'bitable' | 'pptx' | 'unknown';
   wikiNodeToken: string | null;
   spaceId: string | null;
   originalLink: string | null;
@@ -686,7 +687,10 @@ export class SyncEngine {
     //      sheet 子表的 CSV 经 LayoutReconstructor 重构生成 markdown。
     let fetched: FetchedDocument;
 
-    if (doc.objType === 'bitable') {
+    if (doc.objType === 'pptx') {
+      // 上传的 PPTX 只支持 Drive 原件下载，须等库外 staging 就绪。
+      fetched = { content: '', images: [], attachments: [], sheets: [], url: '', obj_token: doc.objToken };
+    } else if (doc.objType === 'bitable') {
       // P0 决策（2026-10，同 sheet 3380002 教训）：bitable 走 docs+fetch 会被
       // 飞书拒绝（code 3380002，Unsupported document type），历史链路把它折叠
       // 为 unknown 后只产出元数据占位。这里与 sheet 同构：跳过 docs+fetch，
@@ -844,6 +848,12 @@ export class SyncEngine {
     // attachments/ ——目录约定与 sheet / docx 完全一致。任一硬失败（表清
     // 单/字段/记录读取失败）在此抛出，同步中止不推进 synced 基线。
     let bitableResult: BitableExportResult | null = null;
+    if (doc.objType === 'pptx') {
+      const pptx = await measureSyncPhase('media', () =>
+        stagePptx(this.requireLarkCliClient(), doc.objToken, stagingDocDir));
+      expandedContent = pptx.markdown;
+      attachments.push({ token: doc.objToken, path: pptx.file, name: doc.title });
+    }
     if (doc.objType === 'bitable') {
       const exporter = new BitableExporter(this.requireLarkCliClient());
       bitableResult = await exporter.exportBitable({
@@ -944,7 +954,7 @@ export class SyncEngine {
     // "no prior version" signal for the adapter.
     //    bitable 跳过 LLM（P0 决策）：数据表格 LLM 重排有丢数据风险，
     //    bitable 的 markdown 是 API 数据的确定性投影，必须逐字节可重现。
-    if (this.contentAdapter && options.enableLLM && localMdPath && doc.objType !== 'bitable') {
+    if (this.contentAdapter && options.enableLLM && localMdPath && doc.objType !== 'bitable' && doc.objType !== 'pptx') {
       try {
         const localOldContent = await this.readLocalMarkdown(localMdPath);
         // P3 新接口: ContentAdapter.adaptContent(rawContent, localOld,
@@ -1015,7 +1025,7 @@ export class SyncEngine {
     if (fetched.referenceMap !== undefined) {
       commentExtraction = extractRefmapComments(fetched.referenceMap);
     }
-    if (process.env.FEISHU_SYNC_LEGACY_WRITE === '1' && !workbook && !sheetFallback) {
+    if (process.env.FEISHU_SYNC_LEGACY_WRITE === '1' && !workbook && !sheetFallback && doc.objType !== 'pptx') {
       await this.writeLocalMarkdown(localMdPath, finalContent, headerMeta);
       await this.updateLocalMap(doc, localMdPath);
     } else {
@@ -2262,7 +2272,7 @@ export class SyncEngine {
    *
    * Field emission rules:
    *   - obj_token, fetch_date are always emitted (always available).
-   *   - obj_type emitted only when docx/sheet/slides (the concrete types
+   *   - obj_type emitted only when docx/sheet/slides/bitable/pptx (the concrete types
    *     parseYamlHtmlHeader recognizes). 'unknown' is omitted so the
    *     parser falls back to its default 'docx' classification rather
    *     than persisting 'unknown'.
@@ -2307,6 +2317,7 @@ export class SyncEngine {
       || meta.objType === 'sheet'
       || meta.objType === 'slides'
       || meta.objType === 'bitable'
+      || meta.objType === 'pptx'
     ) {
       lines.push(`  obj_type: ${this.yamlScalar(meta.objType)}`);
     }

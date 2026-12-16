@@ -31,6 +31,7 @@ import {
   buildLarkCliEnvironment,
   findExecutableOnPath,
   getNodeRuntimeCandidateDirectories,
+  missingLarkScopes,
   quoteWindowsExecutablePath,
   quoteWindowsShellArguments,
   resolveLarkCliExecutable,
@@ -180,11 +181,13 @@ export interface DeviceAuthSession {
   deviceCode: string;
   /** 秒；lark-cli 契约默认 600。 */
   expiresIn: number;
-  /** 本次 device flow 实际请求的 scope 集（并集被整单拒绝降级后为最小必需集）。
+  /** 本次 device flow 实际请求的 scope 集（以最后一次有效请求为准）。
    * 供前端等待态提示「授权页需勾选全部 N 项权限」——2026-10 实测（新设备
    * 全新授权案例 + 同事 9 月案例交叉证实）：飞书授权页存在权限勾选列表，
    * 未勾选/未列出的 scope 会被服务端静默丢弃且流程仍报「授权成功」。 */
   requestedScopes: string[];
+  /** 上游拒绝原请求后，本次未能继续申请的附加权限。 */
+  skippedScopes?: string[];
   mode: DeviceAuthMode;
   /** 本次请求的 scope 面（S12；缺省 read。write = 请求基线含 WRITE_SCOPES）。 */
   scopeSet?: DeviceAuthScopeSet;
@@ -195,6 +198,8 @@ export type DeviceAuthMode = 'reauthorize' | 'switch_account';
 
 interface PendingDeviceAuth {
   deviceCode: string;
+  requiredScopes: string[];
+  expectedScopes: string[];
   mode: DeviceAuthMode;
   previousAccount?: LarkCliAuthReadiness['account'];
   controller: AbortController;
@@ -213,6 +218,7 @@ export interface DeviceAuthCompleteResult {
   larkCliVersion?: string;
   currentScopes?: string[];
   missingScopes?: string[];
+  missingAdditionalScopes?: string[];
   identity?: string;
   error?: string;
   account?: LarkCliAuthReadiness['account'];
@@ -260,12 +266,35 @@ function errorText(error: unknown): string {
   return String(error);
 }
 
-/** 从 execFile 的 error 上恢复 stdout/stderr 尾部（npm 失败诊断用）。 */
+/** 合并进程输出用于识别错误类型，展示时另行去重。 */
 function execErrorOutput(error: unknown): string {
   const candidate = error as { stdout?: unknown; stderr?: unknown } | null;
   const stdout = typeof candidate?.stdout === 'string' ? candidate.stdout : '';
   const stderr = typeof candidate?.stderr === 'string' ? candidate.stderr : '';
   return `${stderr}\n${stdout}\n${errorText(error)}`.trim();
+}
+
+/** execFile 的 message 常把命令和 stderr 再拼一遍，超时时则可能只有命令。 */
+function npmFailure(error: unknown, retry?: string): LarkCliInstallResult {
+  const err = error as { code?: string | number; signal?: string; killed?: boolean; stdout?: string; stderr?: string };
+  const output = [err.stdout, err.stderr].filter(Boolean).join('\n').trim();
+  const detail = output || errorText(error).trim();
+  const facts: string[] = [];
+  if (retry) facts.push(retry);
+  if (err.killed && (err.code == null || err.code === 'ETIMEDOUT')) {
+    facts.push(`安装超时（${NPM_INSTALL_TIMEOUT_MS / 60_000} 分钟），请检查 npm 源和网络连接`);
+  }
+  if (typeof err.code === 'number') facts.push(`退出码 ${err.code}`);
+  if (typeof err.code === 'string') facts.push(`错误码 ${err.code}`);
+  if (err.signal) facts.push(`终止信号 ${err.signal}`);
+  if (!output && /^Command failed:[^\n]*$/.test(detail)) {
+    facts.push('npm 未返回详细日志。可用 npm config get cache 查看缓存目录，再检查其中的 _logs 文件夹。');
+  }
+  return {
+    ok: false, reason: 'npm_failed',
+    error: facts.join('，') || undefined,
+    output: tailLines(detail, INSTALL_OUTPUT_TAIL_LINES),
+  };
 }
 
 /**
@@ -345,10 +374,14 @@ export function parseLenientDeviceAuthJson(raw: string): Record<string, unknown>
         // fall through to the structured error below
       }
     }
-    throw new LarkCliManagerError(
-      `无法解析 lark-cli 设备授权输出：${tailLines(cleaned, 3)}`,
-      'parse_failed',
-    );
+    // 部分 CLI 同时输出逐行 JSON 日志。只取授权结果，不能把日志或设备码回显给用户。
+    for (const line of cleaned.split(/\r?\n/).reverse()) {
+      try {
+        const value = JSON.parse(line);
+        if (value?.device_code || value?.event === 'authorization_complete' || value?.ok === false) return value;
+      } catch { /* 跳过非 JSON 日志行。 */ }
+    }
+    throw new LarkCliManagerError('无法解析 lark-cli 设备授权输出', 'parse_failed');
   }
 }
 
@@ -372,7 +405,11 @@ export function extractUpstreamAuthErrorMessage(parsed: Record<string, unknown>)
 function parseDeviceAuthOutput(output: { stdout?: string; stderr?: string }): Record<string, unknown> {
   for (const raw of [output.stdout, output.stderr]) {
     if (!raw?.trim()) continue;
-    try { return parseLenientDeviceAuthJson(raw); } catch { /* 继续尝试另一个输出流 */ }
+    try {
+      const parsed = parseLenientDeviceAuthJson(raw);
+      if (parsed.device_code || parsed.event === 'authorization_complete'
+        || parsed.ok === false || parsed.error || parsed.missing) return parsed;
+    } catch { /* 继续尝试另一个输出流 */ }
   }
   throw new LarkCliManagerError('lark-cli 未返回有效的设备授权结果，请重新认证', 'device_auth_start_failed', 502);
 }
@@ -415,23 +452,22 @@ export class LarkCliManager {
     private readonly discovery: ExecDiscoveryOptions = {},
   ) {}
 
-  /**
-   * 组合 lark-cli 认证就绪状态 + npm 可用性。checkAuthReady 的错误文案
-   * （未安装/未找到）是安装检测的依据：lark-cli 缺失时 execFile ENOENT
-   * 被分类为「未找到 lark-cli」，且此时不携带 larkCliVersion。
-   */
+  /** CLI 仍使用组合状态，设置页已有 auth-status，只需另查 npm。 */
   async getToolStatus(): Promise<LarkCliToolStatus> {
     const auth = await this.larkCliClient.checkAuthReady();
-    const npm = this.findNpm();
-    const notInstalledHint = auth.error
-      ? /(?:未安装|未找到|not installed|not found|ENOENT)/i.test(auth.error)
-      : false;
     return {
-      larkCliInstalled: auth.larkCliVersion != null || !notInstalledHint,
+      larkCliInstalled: auth.larkCliInstalled !== false,
       larkCliVersion: auth.larkCliVersion,
       authReady: auth.ready === true,
       missingScopes: auth.missingScopes ?? [],
       error: auth.error,
+      ...await this.getNpmStatus(),
+    };
+  }
+
+  async getNpmStatus() {
+    const npm = this.findNpm();
+    return {
       npmAvailable: npm.available,
       npmPath: npm.path,
       // 最新版本对比（2026-09）：绿色只应留给真正最新的安装；落后时前端
@@ -564,12 +600,7 @@ export class LarkCliManager {
           );
           rawOutput = `${stdout}\n${stderr}`.trim();
         } catch (mirrorError) {
-          return {
-            ok: false,
-            reason: 'npm_failed',
-            output: tailLines(execErrorOutput(mirrorError), INSTALL_OUTPUT_TAIL_LINES),
-            error: `npm 网络连接超时（尝试官方源与镜像源均失败）：${errorText(firstError)}`,
-          };
+          return npmFailure(mirrorError, '连接 npm 源失败，切换镜像后仍未成功');
         }
       } else if (isPermissionDenied) {
         // 权限问题：尝试安装至用户免权限目录 ~/.npm-global
@@ -578,7 +609,7 @@ export class LarkCliManager {
         try {
           const { stdout, stderr } = await execFileAsync(
             quoteWindowsExecutablePath(npm.path, this.discovery.platform ?? process.platform),
-            ['install', '-g', '--prefix', userPrefix, '@larksuite/cli@latest'],
+            quoteWindowsShellArguments(['install', '-g', '--prefix', userPrefix, '@larksuite/cli@latest'], platform),
             {
               timeout: NPM_INSTALL_TIMEOUT_MS,
               encoding: 'utf-8',
@@ -589,20 +620,10 @@ export class LarkCliManager {
           );
           rawOutput = `${stdout}\n${stderr}\n(已自动切换至免权限目录: ${userPrefix})`.trim();
         } catch (prefixError) {
-          return {
-            ok: false,
-            reason: 'npm_failed',
-            output: tailLines(execErrorOutput(prefixError), INSTALL_OUTPUT_TAIL_LINES),
-            error: `npm 全局安装权限不足（EACCES/EPERM），建议检查目录权限：${errorText(firstError)}`,
-          };
+          return npmFailure(prefixError, 'npm 全局安装权限不足，改用用户目录后仍未成功');
         }
       } else {
-        return {
-          ok: false,
-          reason: 'npm_failed',
-          output: tailLines(errOut, INSTALL_OUTPUT_TAIL_LINES),
-          error: errorText(firstError),
-        };
+        return npmFailure(firstError);
       }
     }
 
@@ -640,7 +661,7 @@ export class LarkCliManager {
    */
   async startDeviceAuth(
     mode: DeviceAuthMode = 'reauthorize',
-    options: { scopeSet?: DeviceAuthScopeSet; includeOptionalScopes?: boolean } = {},
+    options: { scopeSet?: DeviceAuthScopeSet; includeOptionalScopes?: boolean; includeFileDownload?: boolean } = {},
   ): Promise<DeviceAuthSession> {
     if (mode !== 'reauthorize' && mode !== 'switch_account') {
       throw new LarkCliManagerError('未知认证模式', 'invalid_auth_mode', 400);
@@ -651,11 +672,17 @@ export class LarkCliManager {
     // await 前占位，防止双击产生两份同时改写 CLI 登录态的授权。
     const pending: PendingDeviceAuth = {
       deviceCode: '', mode, controller: new AbortController(), completing: false,
+      requiredScopes: [], expectedScopes: [],
     };
     this.pendingDeviceAuth = pending;
     const includeOptionalScopes = options.includeOptionalScopes === true;
     try {
-      const required = await this.resolveRequiredScopes();
+      // 下载上传的 PPTX 需要独立的云空间文件权限。只在用户主动申请时
+      // 加到本次必需集，回退重试和完成核验都不能丢失这个授权目标。
+      const required = [...new Set([
+        ...await this.resolveRequiredScopes(),
+        ...(options.includeFileDownload ? ['drive:file:download'] : []),
+      ])];
       // 本地快照用于记录旧账号，不能把它当作通过联网验证的就绪状态。
       const before = await this.larkCliClient.checkAuthReady({ verify: false });
       pending.previousAccount = before.account;
@@ -676,8 +703,11 @@ export class LarkCliManager {
         ? enabledOptionalScopes(await this.resolveOptionalScopeConfig())
         : [];
       const retired = new Set(RETIRED_REQUEST_SCOPES);
-      const union = [...new Set([...granted, ...requestBase, ...optional])]
-        .filter((s) => s.trim() && !retired.has(s));
+      const union = [...new Set([...granted, ...requestBase, ...optional].map((s) => s.trim()))]
+        .filter((s) => s && !retired.has(s));
+      // 显式写授权缺项必须失败。历史附加授权若未保留，单独告知，不能阻断同步。
+      pending.requiredScopes = options.scopeSet === 'write' ? requestBase : required;
+      pending.expectedScopes = union;
       const attempt = async (scopes: string[]) => {
         const args = ['auth', 'login', '--no-wait', '--json', '--scope', scopes.join(' ')];
         try {
@@ -693,11 +723,19 @@ export class LarkCliManager {
       };
       let requestedScopes = union;
       let out = await attempt(union);
-      if (union.some((s) => !requestBase.includes(s)) && INVALID_SCOPE_RE.test(`${out.stdout}\n${out.stderr}`)) {
-        // 整单拒绝（含可选 scope 未在 OAuth 应用注册的形态）：降级为最小
-        // 必需集重试——可选 scope 与已授额外集一并退场，基础授权仍可完成。
-        out = await attempt(requestBase);
-        requestedScopes = requestBase;
+      // 历史权限失效时先保留已开启功能，再逐步收窄。仅明确拒绝 scope 时
+      // 重试，不能在网络错误等结果不明时创建第二份授权会话。
+      for (const candidate of [[...new Set([...requestBase, ...optional])], requestBase, pending.requiredScopes]) {
+        if (!INVALID_SCOPE_RE.test(`${out.stdout}\n${out.stderr}`)) break;
+        if (!requestedScopes.some((s) => !candidate.includes(s))) continue;
+        requestedScopes = candidate;
+        out = await attempt(requestedScopes);
+      }
+      if (INVALID_SCOPE_RE.test(`${out.stdout}\n${out.stderr}`)) {
+        throw new LarkCliManagerError(
+          `飞书拒绝了本次权限申请，请联系管理员核对应用已开通的权限：${requestedScopes.join('、')}`,
+          'device_auth_start_failed', 502,
+        );
       }
       const parsed = parseDeviceAuthOutput(out);
       const deviceCode = typeof parsed.device_code === 'string' ? parsed.device_code : '';
@@ -713,7 +751,12 @@ export class LarkCliManager {
         void this.cancelDeviceAuth(deviceCode).catch(() => undefined);
       }, Math.min(expiresIn * 1000, DEVICE_AUTH_COMPLETE_TIMEOUT_MS));
       pending.expiryTimer.unref?.();
-      return { verificationUrl, deviceCode, expiresIn, requestedScopes, scopeSet, mode, previousAccount: before.account };
+      const skippedScopes = union.filter((s) => !requestedScopes.includes(s));
+      return {
+        verificationUrl, deviceCode, expiresIn, requestedScopes, mode, previousAccount: before.account,
+        scopeSet: scopeSet === 'write' && WRITE_SCOPES.every((s) => requestedScopes.includes(s)) ? 'write' : 'read',
+        ...(skippedScopes.length ? { skippedScopes } : {}),
+      };
     } catch (error) {
       this.releaseDeviceAuth(pending);
       throw deviceAuthStartError(error);
@@ -797,30 +840,52 @@ export class LarkCliManager {
     pending.completing = true;
     try {
       // 必须确认本次流程成功及其账号，不能借用此前缓存的 ready。
-      const { stdout } = await this.runDeviceAuthCommand(pending,
+      const output = await this.runDeviceAuthCommand(pending,
         ['auth', 'login', '--device-code', deviceCode, '--json'], DEVICE_AUTH_COMPLETE_TIMEOUT_MS);
-      const parsed = parseLenientDeviceAuthJson(stdout);
+      const parsed = parseDeviceAuthOutput(output);
       if (parsed.ok === false || parsed.event !== 'authorization_complete'
         || typeof parsed.user_open_id !== 'string' || !parsed.user_open_id.trim()) {
         return { ok: false, ready: false, error: extractUpstreamAuthErrorMessage(parsed) || '未收到本次授权成功及账号信息，请重新认证' };
       }
+      // 设备码已使用，排队进行联网核验时不能再被设备码过期定时器取消。
+      clearTimeout(pending.expiryTimer);
       const readiness = await this.larkCliClient.checkAuthReady({ verify: true });
       if (pending.controller.signal.aborted || pending.cancelling) {
         return { ok: false, ready: false, error: '认证已取消' };
       }
-      if (readiness.account?.id !== parsed.user_open_id) {
+      if (!readiness.account?.id) {
+        return { ...readiness, ok: false, ready: false, error: readiness.error || '无法联网确认本次授权账号，请重新检测。' };
+      }
+      if (readiness.account.id !== parsed.user_open_id) {
         return { ...readiness, ok: false, ready: false, error: '当前账号与本次授权账号不一致，请重新认证' };
       }
       if (pending.mode === 'switch_account' && pending.previousAccount?.id === readiness.account.id) {
         return { ...readiness, ok: false, ready: false, error: '仍然授权了原账号。请在浏览器切换到新飞书账号，再点击「重试切换账号」。' };
       }
-      return { ...readiness, ok: true, ready: readiness.ready && readiness.verified === true };
+      if (pending.mode === 'reauthorize' && pending.previousAccount?.id
+        && pending.previousAccount.id !== readiness.account.id) {
+        return { ...readiness, ok: false, ready: false, error: '浏览器授权了不同账号，原账号未完成重新认证。请核对当前账号，需要切回时请选择「切换飞书账号」。' };
+      }
+      if (!readiness.ready || !readiness.verified) return { ...readiness, ok: true, ready: false };
+      const granted = readiness.currentScopes ?? [];
+      const missingScopes = missingLarkScopes(pending.requiredScopes, granted);
+      if (missingScopes.length) {
+        return {
+          ...readiness, ok: true, ready: false, missingScopes,
+          error: `本次授权仍缺少权限：${missingScopes.join('、')}。请检查授权页勾选项和管理员批准状态。`,
+        };
+      }
+      const missingAdditionalScopes = missingLarkScopes(pending.expectedScopes, granted);
+      return {
+        ...readiness, ok: true, ready: true,
+        ...(missingAdditionalScopes.length ? { missingAdditionalScopes } : {}),
+      };
     } catch (error) {
       // 不附加包含 deviceCode 的完整 Command failed 命令行。
       let message = '本次授权未完成，请重新认证；若账号或应用被停用，请联系管理员。';
       const output = error as { stdout?: string; stderr?: string };
       try {
-        const parsed = parseLenientDeviceAuthJson(output.stdout || output.stderr || '');
+        const parsed = parseDeviceAuthOutput(output);
         const missing = Array.isArray(parsed.missing) ? parsed.missing.filter((s) => typeof s === 'string') : [];
         message = extractUpstreamAuthErrorMessage(parsed)
           || (missing.length ? `本次授权仍缺少权限：${missing.join('、')}。请检查授权页勾选项和管理员批准状态。` : message);

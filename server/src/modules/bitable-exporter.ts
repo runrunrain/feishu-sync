@@ -226,7 +226,7 @@ function asArray(value: unknown): any[] {
 /**
  * 翻页拉全一个列表端点。终止条件三重兜底：
  *   ① has_more === false（显式终点）
- *   ② 本页条数 < limit（服务端隐式终点）
+ *   ② 未提供 has_more 且本页条数 < limit（服务端隐式终点）
  *   ③ 本页为空
  * 外加条数硬上限（maxItems），超限置 truncated 并停止。页面数额外设
  * ceil(maxItems/limit)+2 的保险丝，防止 API 在「整页返回 + has_more 缺失」
@@ -247,6 +247,7 @@ async function paginateAll<T>(
   for (let page = 0; page < maxPages; page += 1) {
     const slice = await fetchPage(offset, limit);
     if (slice.items.length === 0) {
+      if (slice.hasMore === true) throw new Error(`${context} 空页仍标记有后续数据`);
       exhaustedByServer = true;
       break;
     }
@@ -256,7 +257,7 @@ async function paginateAll<T>(
       exhaustedByServer = true;
       break;
     }
-    if (slice.items.length < limit) {
+    if (slice.hasMore == null && slice.items.length < limit) {
       exhaustedByServer = true;
       break;
     }
@@ -272,7 +273,6 @@ async function paginateAll<T>(
     collected.length = maxItems;
     truncated = true;
   }
-  void context;
   return { items: collected, truncated };
 }
 
@@ -1288,7 +1288,7 @@ function resolveDownloadedFile(downloadDir: string, response: unknown): string {
     root.saved_path ?? root.savedPath ?? root.path ?? root.file_path ?? root.filePath,
   );
   if (reported) {
-    const resolved = path.resolve(reported);
+    const resolved = path.resolve(path.dirname(downloadDir), reported);
     if (isInsideDirectory(downloadDir, resolved) && isNonEmptyFile(resolved)) {
       return resolved;
     }

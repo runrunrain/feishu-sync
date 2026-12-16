@@ -188,9 +188,6 @@ describe('execLarkCli not-installed classification (P0-Win regression)', () => {
   });
 
   it('checkAuthReady passes the not-found message through without 认证检查失败 prefix', async () => {
-    // 端到端：未安装 → execute 抛未找到 → checkAuthReady 透传 →
-    // getToolStatus（lark-cli-manager）的 /未安装|未找到/ 正则点亮
-    // larkCliInstalled=false → 前端出现「一键安装」面板。
     const client = new LarkCliClient({
       requiredScopes: [],
       timeout: 5_000,
@@ -201,8 +198,34 @@ describe('execLarkCli not-installed classification (P0-Win regression)', () => {
 
     expect(readiness.ready).toBe(false);
     expect(readiness.error).toBe(LARK_CLI_NOT_FOUND_MESSAGE);
-    // 与 getToolStatus 的 notInstalledHint 同源判定，防止文案漂移后误判。
-    expect(/(?:未安装|未找到|not installed|not found|ENOENT)/i.test(readiness.error ?? '')).toBe(true);
+    expect(readiness.larkCliInstalled).toBe(false);
+  });
+
+  it('does not treat 未找到有效 JSON as a missing executable', async () => {
+    mocks.execFile.mockImplementation((...args: unknown[]) => {
+      (args.at(-1) as (...a: unknown[]) => void)(null, { stdout: '{incomplete', stderr: '' });
+    });
+    const result = await makeClient().checkAuthReady();
+    expect(result.error).toContain('未找到有效 JSON');
+    expect(result.larkCliInstalled).not.toBe(false);
+  });
+
+  it('retains the expired local account and grants without accepting a failed online probe', async () => {
+    const snapshot = JSON.stringify({ identity: 'user', identities: {
+      user: { openId: 'test-user', status: 'expired', available: false, scope: ['wiki:node:retrieve,offline_access', 'wiki:node:retrieve'] },
+    } });
+    mocks.execFile.mockImplementation((...args: unknown[]) => {
+      const callback = args.at(-1) as (...a: unknown[]) => void;
+      if ((args[1] as string[])[0] === '--version') return callback(null, { stdout: '1.0.93', stderr: '' });
+      callback(Object.assign(new Error('token expired'), { code: 1, stdout: snapshot, stderr: 'token expired' }));
+    });
+    const client = makeClient();
+    expect(await client.checkAuthReady({ verify: false })).toMatchObject({
+      ready: false, account: { id: 'test-user' }, currentScopes: ['wiki:node:retrieve', 'offline_access'],
+    });
+    const online = await client.checkAuthReady();
+    expect(online.ready).toBe(false);
+    expect(online.verified).not.toBe(true);
   });
 });
 
@@ -260,7 +283,6 @@ describe('execLarkCli config/not_configured classification (P0 regression)', () 
     // 版本不能随 catch 丢失：前端据此显示已安装版本，getToolStatus 据此
     // 判定 larkCliInstalled=true。
     expect(readiness.larkCliVersion).toBe('lark-cli 1.2.3');
-    // notInstalledHint 正则不得误命中（「已安装」≠「未安装」）。
-    expect(/(?:未安装|未找到)/.test(readiness.error ?? '')).toBe(false);
+    expect(readiness.larkCliInstalled).toBe(true);
   });
 });

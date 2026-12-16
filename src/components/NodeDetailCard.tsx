@@ -65,6 +65,8 @@ interface NodeDetailCardProps {
 const TYPE_ICON = {
   docx: FileText,
   sheet: Table,
+  bitable: Table,
+  pptx: FileType,
   slides: FileType,
   unknown: FileType,
 };
@@ -72,6 +74,8 @@ const TYPE_ICON = {
 const TYPE_LABEL = {
   docx: '文档',
   sheet: '表格',
+  bitable: '多维表格',
+  pptx: 'PowerPoint',
   slides: '幻灯片',
   unknown: '未知',
 };

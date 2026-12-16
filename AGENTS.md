@@ -121,13 +121,14 @@ npx tsx scripts/sync-latest.ts --skip-index --apply  # 提交 KB 正文，仅执
 3. `agentInternalRoutes`、`cliAdminRoutes`、`cliRoutes` 依次注册在 `authMiddleware` 之前；其中 `cliAdminRoutes` 须在 `cliRoutes` 之前注册，避免被 `/api/cli/*` 的 CLI 令牌中间件拦截。
 4. `authMiddleware` 之后挂载其余业务路由（共 23 个路由文件，前缀在各路由文件内定义，以 `app.route('/', xxxRoutes)` 挂载）。
 5. **CORS 开关**：`CORS` 开发放行由显式 `CreateServerOptions.corsDevMode` 驱动，不由 `desktopMode` 推导。`dev:all` 与 Electron 生产态均为 `desktopMode=true`，但只有前者放行 `localhost:5173`。改 CORS 前先读该字段注释。
-6. **失效 scope 清理**：`RETIRED_REQUEST_SCOPES`（`config-manager.ts`，当前含 `docs:document:read`）在配置加载迁移与 device flow 发起前都会剔除，防止上游失效 scope 导致整单授权被拒。
+6. **飞书权限**：加载与更新配置时保留自定义权限并补齐 `DEFAULT_REQUIRED_SCOPES` 的 9 项同步权限。配置和设备授权请求均剔除 `RETIRED_REQUEST_SCOPES`（当前含 `docs:document:read`）。重新认证须核对原账号、本次授权账号、联网验证及本次必需权限，附加权限缺失单独提示。普通同步不新增写权限。
 
 ## 核心业务不变量
 
 ### 同步流水线与写盘安全
 
-- **检测与同步分离**：`ChangeDetector`（`change-detector.ts`）遍历飞书知识库子树并对比 `observed_obj_edit_time`，检测**只推进 `observed` 字段**。`SyncEngine`（`sync-engine.ts`）按 `分型读取（docx / sheet / slides）→ 媒体解析与下载 → 本地引用重写 → staging 原子提交 → 推进 synced 基线` 执行。
+- **检测与同步分离**：`ChangeDetector`（`change-detector.ts`）遍历飞书知识库子树并对比 `observed_obj_edit_time`，检测**只推进 `observed` 字段**。`SyncEngine`（`sync-engine.ts`）按 `分型读取（docx / sheet / slides / bitable / pptx）→ 媒体解析与下载 → 本地引用重写 → staging 原子提交 → 推进 synced 基线` 执行。
+- **多维表格与上传的演示文稿**：`base +record-list` 每页单独设置子进程工作目录，`--output` 只传相对路径。仅云端 `file` 且标题以 `.pptx` 结尾的上传文件归为 `pptx`，原件和逐页正文一并提交，索引重建保留该类型。文件下载权限由用户单独申请，不加入基础同步必需集。
 - **不可破基线契约**：只有 staging 原子提交成功后，才推进 `synced_obj_edit_time` 并置为 `synced`。任一资源缺失、媒体下载失败或提交异常均不推进基线。
 - **写盘默认 dry-run**：`SyncOptions.apply` 默认 `false`；落盘须同时传入 `apply: true` 与 `confirmation: 'APPLY'`。`move`、`delete`、路径冲突、父链不完整、未知类型、无权限以及未写回的本地源编辑，一律保留为带 `reasonCode` 的 blocker，绝不自动覆盖。
 - **原子提交顺序不可重排**：`atomic-commit.ts` 严格执行 `库外 staging → 校验 → rename → DB 事务`；文件落盘后 DB 失败时从 rollback 快照恢复（用 `SyncEngineTestHooks` 验证），`assertInsideRoot` 拒绝路径逃逸。

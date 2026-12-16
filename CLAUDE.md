@@ -71,11 +71,13 @@ npx tsx scripts/sync-latest.ts --skip-index --apply  # 提交 KB 正文，仅 cr
 - **四令牌域双向隔离**：Desktop（`X-Desktop-Token`）、CLI（`X-Cli-Token`）、Agent 运行（`X-Agent-Run-Token`）与 LAN MCP（`Authorization: Bearer`）互不接受对方令牌。
 - **挂载顺序不可变**（`server/src/index.ts`）：`app.use('*')` 依赖注入（将模块挂到 context 同名属性 `(c as any).configManager`，非 `c.env`；路由不得自行 `new`）→ `/api/health`（永远公开）→ `agentInternalRoutes` → `cliAdminRoutes` → `cliRoutes` → `authMiddleware`（仅 `desktopMode=true`）→ 其余受保护业务路由（共 23 个路由文件）。
 - **CORS 开发放行由 `CreateServerOptions.corsDevMode` 显式驱动**，不看 `desktopMode`。`dev:all` 与 Electron 生产态都是 `desktopMode=true`，只有前者放行 `localhost:5173`。改 CORS 前先读该字段注释。
-- **`RETIRED_REQUEST_SCOPES`**（`config-manager.ts`）：`docs:document:read` 在上游已失效，加载迁移与 device flow 发起前均会剔除，防止整单授权被拒。
+- **飞书权限**（`config-manager.ts`）：加载和更新配置时补齐 9 项 `DEFAULT_REQUIRED_SCOPES`，保留自定义项。配置和设备授权请求均剔除 `RETIRED_REQUEST_SCOPES`（含 `docs:document:read`）。重新认证核对原账号、本次授权账号、联网验证和必需权限，附加权限缺失单独提示，普通同步不新增写权限。
 
 ## 不可破业务契约
 
 ### 同步引擎、安全写盘与双身份归档
+
+- 多维表格记录和附件导出使用子进程工作目录内的相对路径。上传的 `file` 且标题以 `.pptx` 结尾时，按 `pptx` 保存文件头与索引，Drive 元数据仍查 `file`。原件和逐页 Markdown 一并提交。用户在「飞书认证」显式申请文件下载权限后，必须核验 `drive:file:download`，普通认证不新增该权限。
 
 - **检测/同步解耦**：`ChangeDetector` 只推进 `observed_obj_edit_time`；`SyncEngine` 只有在 `库外 staging → 校验 → rename → DB 事务` 全部成功后才推进 `synced_obj_edit_time` 并置 `synced`。任何资源缺失、下载失败或提交异常均不推进基线。
 - **dry-run 默认**：`SyncOptions.apply` 默认 `false`，写盘须同时传入 `apply: true` 与 `confirmation: 'APPLY'`。`move`、`delete`、路径冲突、父链不完整、未知类型、无权限与未写回源编辑一律生成带 `reasonCode` 的 blocker，不自动覆盖。文件落盘后 DB 失败须经 `atomic-commit.ts` 快照回滚并用 `SyncEngineTestHooks` 验证。

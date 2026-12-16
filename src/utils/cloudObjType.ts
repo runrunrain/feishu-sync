@@ -15,7 +15,7 @@ export function unsupportedCloudTypeHint(cloudObjType?: string | null): string |
     return '思维笔记暂不支持同步，可在飞书中导出为文档后纳入';
   }
   if (type === 'file') {
-    return '云空间文件暂不支持同步';
+    return '上传的云空间文件目前仅支持 .pptx';
   }
   return null;
 }

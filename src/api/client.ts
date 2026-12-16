@@ -358,15 +358,10 @@ export async function getAuthStatus(): Promise<AuthStatus> {
 // Lark-cli Onboarding API（新用户引导：安装/更新/设备授权）
 // ============================================================================
 
-/** GET /api/feishu/lark-cli/status —— 安装/认证/npm 组合状态。 */
-export interface LarkCliToolStatus {
-  larkCliInstalled: boolean;
-  larkCliVersion?: string;
+/** 设置页的认证、安装状态统一取 auth-status，这里仅补充 npm 信息。 */
+export interface LarkCliNpmStatus {
   /** registry 最新版（npm view，查询失败时缺省）。 */
   latestLarkCliVersion?: string;
-  authReady: boolean;
-  missingScopes?: string[];
-  error?: string;
   npmAvailable: boolean;
   npmPath: string | null;
 }
@@ -388,6 +383,7 @@ export interface DeviceAuthStartResult {
   expiresIn: number;
   /** 本次请求的 scope 集（2026-10 起服务端返回；旧版本无此字段）。 */
   requestedScopes?: string[];
+  skippedScopes?: string[];
   /** S12：read=同步读权限；write=额外并入 docx:document:write_only。 */
   scopeSet?: 'read' | 'write';
   mode: DeviceAuthMode;
@@ -403,6 +399,7 @@ export interface DeviceAuthCompleteResult {
   larkCliVersion?: string;
   currentScopes?: string[];
   missingScopes?: string[];
+  missingAdditionalScopes?: string[];
   identity?: string;
   error?: string;
   account?: AuthStatus['account'];
@@ -422,8 +419,8 @@ export interface ConfigInitCompleteResult {
   error?: string;
 }
 
-export async function getLarkCliStatus(): Promise<LarkCliToolStatus> {
-  return request<LarkCliToolStatus>('/api/feishu/lark-cli/status');
+export async function getLarkCliNpmStatus(): Promise<LarkCliNpmStatus> {
+  return request<LarkCliNpmStatus>('/api/feishu/lark-cli/status?npmOnly=1');
 }
 
 export async function installLarkCli(): Promise<LarkCliInstallResult> {
@@ -435,7 +432,7 @@ export async function installLarkCli(): Promise<LarkCliInstallResult> {
 
 export async function startDeviceAuth(
   mode: DeviceAuthMode = 'reauthorize',
-  options: { scopeSet?: 'read' | 'write'; includeOptionalScopes?: boolean } = {},
+  options: { scopeSet?: 'read' | 'write'; includeOptionalScopes?: boolean; includeFileDownload?: boolean } = {},
 ): Promise<DeviceAuthStartResult> {
   return request<DeviceAuthStartResult>('/api/feishu/auth/device/start', {
     method: 'POST',
@@ -443,6 +440,7 @@ export async function startDeviceAuth(
       mode,
       ...(options.scopeSet ? { scopeSet: options.scopeSet } : options.includeOptionalScopes ? {} : { scopeSet: 'read' }),
       ...(options.includeOptionalScopes ? { includeOptionalScopes: true } : {}),
+      ...(options.includeFileDownload ? { includeFileDownload: true } : {}),
     }),
   });
 }

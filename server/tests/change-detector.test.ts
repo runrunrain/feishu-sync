@@ -276,6 +276,19 @@ describe('ChangeDetector.compareWithLocalRecords cloudObjType passthrough (P2-S8
     store = new MockLocalMapStore();
   });
 
+  it('recognizes only uploaded PPTX files and maps them back to Drive file for fast checks', async () => {
+    const out = await runCompare(store, [
+      makeCloud({ obj_token: 'P', node_token: 'p', obj_type: 'file', title: '演示.PPTX' }),
+      makeCloud({ obj_token: 'M', node_token: 'm', obj_type: 'mindnote', title: '演示.pptx' }),
+      makeCloud({ obj_token: 'S', node_token: 's', obj_type: 'slides', title: '演示.pptx' }),
+      makeCloud({ obj_token: 'F', node_token: 'f', obj_type: 'file', title: '演示.pptx.zip' }),
+    ]);
+    expect(Object.fromEntries(out.map((d) => [d.objToken, d.objType]))).toEqual({
+      P: 'pptx', M: 'unknown', S: 'slides', F: 'unknown',
+    });
+    expect((new ChangeDetector({} as any, store as any) as any).toDriveMetaDocType('pptx')).toBe('file');
+  });
+
   it('carries the raw cloud obj_type on collapsed unknown types (mindnote/file)', async () => {
     const out = await runCompare(store, [
       makeCloud({ obj_token: 'MN', node_token: 'nMN', obj_type: 'mindnote', title: '思维笔记' }),
