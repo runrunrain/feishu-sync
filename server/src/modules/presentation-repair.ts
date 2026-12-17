@@ -7,6 +7,22 @@ import path from 'node:path';
 import type { DocumentRecord } from '../types/index.js';
 import { localPathState } from './local-path-state.js';
 
+/** null 表示正文与映射身份不符，undefined 表示尚无受管附件。 */
+export function presentationReference(text: string, objToken: string) {
+  const header = /^\uFEFF?<!--\s*\r?\nfeishu_sync:\s*\r?\n([\s\S]*?)\r?\n-->/.exec(text)?.[1];
+  const token = header?.match(/^ {2}obj_token: "([^"]+)"/m)?.[1];
+  if (token && token !== objToken) return null;
+  // 旧版上传文件仅正文含哈希链接，已有完整原件时不建议降级为图片。
+  const relative = header?.match(/^ {2}source_presentation: "(attachments\/presentation-[a-f0-9]{64}\.pptx)"\s*$/m)?.[1]
+    ?? /^\[打开 (?:PowerPoint 原件|PowerPoint 导出文件|重建的 PowerPoint)\]\((attachments\/presentation-[a-f0-9]{64}\.pptx)\)/m.exec(text)?.[1];
+  if (!relative) return;
+  const acquisition = header?.match(/^ {2}source_acquisition: "([^"]+)"\s*$/m)?.[1];
+  return {
+    href: relative,
+    mode: acquisition === 'read-reconstruction' || acquisition === 'preview-source' ? acquisition : 'native',
+  } as const;
+}
+
 export function presentationRepair(root: string | undefined, doc: DocumentRecord) {
   const md = doc.localMdPath;
   if ((doc.objType !== 'pptx' && doc.objType !== 'slides') || !root || !md || !/\.md$/i.test(md)
@@ -18,12 +34,9 @@ export function presentationRepair(root: string | undefined, doc: DocumentRecord
     try {
       text = buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.length, 0)).toString('utf8');
     } finally { fs.closeSync(fd); }
-    const header = /^\uFEFF?<!--\s*\r?\nfeishu_sync:\s*\r?\n([\s\S]*?)\r?\n-->/.exec(text)?.[1];
-    const token = header?.match(/^ {2}obj_token: "([^"]+)"/m)?.[1];
-    if (token && token !== doc.objToken) return;
-    // 旧版上传文件仅正文含哈希链接，已有完整原件时不建议降级为图片。
-    const relative = header?.match(/^ {2}source_presentation: "(attachments\/presentation-[a-f0-9]{64}\.pptx)"\s*$/m)?.[1]
-      ?? /^\[打开 (?:PowerPoint 原件|重建的 PowerPoint)\]\((attachments\/presentation-[a-f0-9]{64}\.pptx)\)/m.exec(text)?.[1];
+    const ref = presentationReference(text, doc.objToken);
+    if (ref === null) return;
+    const relative = ref?.href;
     if (!relative) return { pptxUpgrade: true } as const;
     const file = path.join(path.dirname(md), relative);
     const state = localPathState(root, file);

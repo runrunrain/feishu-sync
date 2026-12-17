@@ -95,6 +95,7 @@ export interface DesktopAPI {
    * Only http:/https: URLs are accepted; other protocols are rejected.
    */
   openExternal: (url: string) => Promise<DesktopActionResult>;
+  openPresentation?: (objToken: string) => Promise<DesktopActionResult>;
 
   /** 在系统文件管理器中定位并选中文件（绝对路径；父目录则直接打开）。 */
   revealInFolder: (absolutePath: string) => Promise<DesktopActionResult>;

@@ -1,7 +1,7 @@
 /**
  * DocPreviewPanel - 文档预览面板（v0.2.8 布局重构 核心组件）
  *
- * 总览区中栏（主区域）：点击节点树后在此以 MD / CSV 两种格式预览本地文档。
+ * 总览区中栏（主区域）：点击节点树后在此预览 PPTX、Excel、Markdown 或 CSV。
  *
  * 结构：
  *   - 头部（sticky）：类型图标 + 标题 + [渲染|源码] / [MD|CSV] 切换
@@ -20,6 +20,8 @@ import {
   Table,
   FileType,
   FileSearch,
+  Download,
+  ExternalLink,
   CloudOff,
   Code2,
   BookOpen,
@@ -29,10 +31,11 @@ import {
 import { Card } from './common/Card';
 import { MarkdownView, resolveMediaPath } from './preview/MarkdownView';
 import { CsvTableView } from './preview/CsvTableView';
+import { PresentationView } from './preview/PresentationView';
 import { WorkbookView } from './preview/WorkbookView';
 import { SourceCommentsSection } from './SourceCommentsSection';
 import { DocReferenceSection } from './DocReferenceSection';
-import { getDocumentContent, refreshPptx, refreshSheet } from '../api/client';
+import { getDocumentContent, getPresentationBlob, refreshPptx, refreshSheet } from '../api/client';
 import { appLogger } from '../utils/appLogger';
 import { useToast } from './common/Toast';
 import { useConfig } from '../hooks/useConfig';
@@ -64,10 +67,11 @@ const TYPE_LABEL = {
   unknown: '未知',
 } as const;
 
-type FormatTab = 'md' | 'csv' | 'xlsx';
+type FormatTab = 'md' | 'csv' | 'xlsx' | 'pptx';
 type MdMode = 'rendered' | 'source';
 
 export function initialDocumentFormat(data: DocumentContent): FormatTab {
+  if (data.presentation?.pages) return 'pptx';
   if (data.sheetStatus?.acquisition === 'csv-fallback' && data.csvTables.length > 0) return 'csv';
   if (data.workbook) return 'xlsx';
   if (data.mdContent == null && data.csvTables.length > 0) return 'csv';
@@ -113,7 +117,43 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
   const currentToken = useRef(objToken);
   currentToken.current = objToken;
 
+  const deck = content?.objToken === objToken ? content?.presentation : null;
+  const [fileBusy, setFileBusy] = useState(false);
+  const openPresentation = async (download = false) => {
+    if (!objToken || !deck || fileBusy) return;
+    setFileBusy(true);
+    try {
+      if (!download && window.desktop?.openPresentation) {
+        const result = await window.desktop.openPresentation(objToken);
+        if (!result.ok) throw new Error(result.error);
+      } else {
+        const blob = await getPresentationBlob(objToken);
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = (node?.title || '演示文稿').replace(/\.pptx$/i, '').replace(/[\\/:*?"<>|]/g, '_') + '.pptx';
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+      }
+    } catch (error) {
+      toast.push({ type: 'error', message: error instanceof Error ? error.message : '无法打开 PPTX' });
+    } finally { setFileBusy(false); }
+  };
+
+  const handleNavigatePptx = (href: string) => {
+    if (!/^attachments\/presentation-[a-f0-9]{64}\.pptx$/.test(href)) return false;
+    if (!deck || href !== deck.href) {
+      toast.push({ type: 'warning', message: '本地 PPTX 缺失或已更改，请点击「重新获取 PPTX」。' });
+    } else if (!window.desktop?.openPresentation && deck.pages) {
+      setFormatTab('pptx');
+    } else {
+      void openPresentation();
+    }
+    return true;
+  };
+
   const handleOpenFolder = () => {
+    if (deck) { onOpenFolder?.(deck.path); return; }
     if (!node?.local_path) {
       toast.push({ type: 'warning', message: '该节点尚未同步到本地' });
       return;
@@ -122,7 +162,9 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
   };
 
   // 内容加载（objToken/同步时间变化与编辑/放弃/写回后重载共用同一入口）。
+  const requestId = useRef(0);
   const loadContent = useCallback((token: string) => {
+    const id = ++requestId.current;
     setLoading(true);
     setError(null);
     setContent(null);
@@ -132,17 +174,17 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
     let cancelled = false;
     getDocumentContent(token)
       .then((data) => {
-        if (cancelled) return;
+        if (cancelled || id !== requestId.current || currentToken.current !== token) return;
         setContent(data);
         setFormatTab(initialDocumentFormat(data));
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || id !== requestId.current || currentToken.current !== token) return;
         appLogger.error('doc-preview', 'getDocumentContent failed', err);
         setError(err instanceof Error ? err.message : '内容加载失败');
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && id === requestId.current) setLoading(false);
       });
     return () => {
       cancelled = true;
@@ -189,7 +231,7 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
   };
   const activeCsv = csvTables[Math.min(csvIndex, csvTables.length - 1)] ?? null;
   const fileMissing =
-    content != null && content.mdContent == null && csvTables.length === 0 && !content.workbook;
+    content != null && content.mdContent == null && csvTables.length === 0 && !content.workbook && !deck;
   // md 文件所在目录（kbRoot 相对），MarkdownView 用它解析相对图片路径。
   const mdBaseDir = useMemo(() => {
     const p = content?.mdPath ?? '';
@@ -324,18 +366,25 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
           <button
             type="button"
             onClick={handleOpenFolder}
-            disabled={!node.local_path}
-            title={node.local_path ? '在文件夹中打开' : '该节点尚未同步到本地'}
+            disabled={!node.local_path && !deck}
+            title={deck ? '在文件夹中定位 PPTX' : node.local_path ? '在文件夹中打开' : '该节点尚未同步到本地'}
             className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-paper px-2 py-1.5 text-[11px] text-ink-soft font-sans-ui transition-colors hover:bg-paper-2 hover:text-ink disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <FolderOpen className="w-3 h-3" />
-            <span className="hidden xl:inline">打开</span>
+            <span className="hidden xl:inline">{deck ? '定位' : '打开'}</span>
           </button>
 
         </div>
 
         {/* 格式页签：MD / CSV（下划线常驻渲染 + scaleX 过渡，与 TopBar 一致） */}
         <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1">
+          {deck && (
+            <button type="button" onClick={() => setFormatTab('pptx')}
+              className={`relative pb-2 text-xs font-sans-ui ${formatTab === 'pptx' ? 'text-seal font-medium' : 'text-ink-faint hover:text-ink-soft'}`}>
+              PPTX{deck.pages ? ` · ${deck.pages} 页` : ''}
+              {formatTab === 'pptx' && <span aria-hidden className="absolute bottom-0 left-0 right-0 h-[2px] bg-seal" />}
+            </button>
+          )}
           {content?.workbook && (
             <button type="button" onClick={() => setFormatTab('xlsx')} className={`relative pb-2 text-xs font-sans-ui ${formatTab === 'xlsx' ? 'text-seal font-medium' : 'text-ink-faint hover:text-ink-soft'}`}>
               Excel 画板
@@ -361,7 +410,7 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
               }`}
             />
           </button>
-          <button
+          {(!isPresentation || csvTables.length > 0) && <button
             type="button"
             onClick={() => setFormatTab('csv')}
             disabled={csvTables.length === 0}
@@ -378,13 +427,23 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
                 formatTab === 'csv' ? 'scale-x-100' : 'scale-x-0'
               }`}
             />
-          </button>
+          </button>}
+          {deck && (
+            <div className="ml-auto flex flex-wrap items-center gap-3 pb-2 text-xs text-seal">
+              {window.desktop?.openPresentation && (
+                <button type="button" className="inline-flex items-center gap-1 disabled:opacity-50" disabled={fileBusy}
+                  onClick={() => void openPresentation()}><ExternalLink size={13} />打开 PPTX</button>
+              )}
+              <button type="button" className="inline-flex items-center gap-1 disabled:opacity-50" disabled={fileBusy}
+                onClick={() => void openPresentation(true)}><Download size={13} />另存 PPTX</button>
+            </div>
+          )}
           {formatTab === 'xlsx' && content?.workbook && <div ref={setWorkbookToolbar} className="ml-auto pb-1" data-testid="workbook-toolbar-slot" />}
         </div>
       </div>
 
       {/* 内容区 */}
-      <div className={`min-h-0 flex-1 ${formatTab === 'xlsx' && content?.workbook ? 'overflow-hidden' : 'overflow-y-auto scrollbar-thin overscroll-contain'}`}>
+      <div className={`min-h-0 flex-1 ${formatTab === 'pptx' || (formatTab === 'xlsx' && content?.workbook) ? 'overflow-hidden' : 'overflow-y-auto scrollbar-thin overscroll-contain'}`}>
         {loading ? (
           <LoadingSkeleton />
         ) : error ? (
@@ -403,6 +462,8 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
               {node.cloud_match === 'restricted' ? '云端访问受限，未能唯一匹配本地文件。请检查本地文件和飞书访问权限。' : '该文档在云端存在但本地还没有文件，前往「贰 同步」主区同步后即可预览'}
             </p>
           </div>
+        ) : formatTab === 'pptx' && deck && objToken ? (
+          <PresentationView key={`${objToken}-${deck.href}`} objToken={objToken} deck={deck} />
         ) : formatTab === 'xlsx' && content?.workbook ? (
           <WorkbookView key={`${objToken}-${content.workbook.modifiedTime}`} objToken={objToken!} fileName={content.workbook.path} toolbarTarget={workbookToolbar} />
         ) : formatTab === 'md' ? (
@@ -412,6 +473,7 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
                 content={content!.mdContent!}
                 baseDir={mdBaseDir}
                 onNavigateCsv={handleNavigateCsv}
+                onNavigatePptx={isPresentation ? handleNavigatePptx : undefined}
                 feishuHost={feishuHost}
                 resolveSyncedReferences
                 remoteImages="confirm"
@@ -471,7 +533,10 @@ export function DocPreviewPanel({ node, onOpenFolder, className = '' }: DocPrevi
       {content?.objType === 'sheet' && !content.workbook && !loading && (
         <p className="shrink-0 border-t border-line bg-paper px-4 py-2 text-[11px] text-ink-soft">此表格为历史文本版本，重新同步后可查看带布局的 Excel 画板。</p>
       )}
-      {formatTab !== 'xlsx' && (content?.mdPath || activeCsv) && (
+      {isPresentation && hasMd && !deck && !loading && (
+        <p className="shrink-0 border-t border-line px-4 py-2 text-xs text-ink-soft">本地 PPTX 缺失或未通过校验，请点击「重新获取 PPTX」。</p>
+      )}
+      {formatTab !== 'xlsx' && formatTab !== 'pptx' && (content?.mdPath || activeCsv) && (
         <div className="shrink-0 border-t border-line/60 bg-paper/60 px-4 py-2">
           <p
             className="truncate text-[11px] text-ink-faint font-mono"

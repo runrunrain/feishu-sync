@@ -110,6 +110,7 @@ feishu_sync:
 - 上传的 PowerPoint 仅在云端类型为 `file` 且标题以 `.pptx` 结尾时识别。文件头和 `documents.obj_type` 写入 `pptx`，Drive 元数据查询使用 `file`。在线演示文稿继续使用 `slides`。旧库在启动时事务性扩展 CHECK 约束，保留原有文档、子表和索引。
 - `pptx` 正文按演示顺序提取各页文本，链接到同目录下的 `attachments/presentation-<SHA256>.pptx`。附件与正文共同提交，缺失、损坏、加密或解析失败时不更新同步基线。再次检测确认文件可用后，旧版因 `unsupported_type` 挂起的 PPTX 恢复正常变更判定。
 - PPTX 的 `feishu_sync` 头新增 `source_format: "pptx"`、`source_presentation`（上述附件相对路径）与 `source_acquisition`。获取方式 `native` 表示原件下载或在线幻灯片导出，`preview-source` 表示源文件预览，`read-reconstruction` 表示完整 PDF 预览逐页渲染或整套幻灯片截图重建，页面为图片，可提取文字写入备注及 Markdown。只使用当前用户可获取的文件，不接受缩略图、分片和纯文字预览。
+- `GET /api/mapping/content/:objToken` 的 `presentation` 返回受管附件的相对路径、获取方式、大小、修改时间和可预览页数。仅整页图重建版支持按页预览。桌面鉴权下的 `GET /api/mapping/presentation/:objToken/:action` 提供 `page?number=1`（从 1 起）、`file`（原字节）和 `location`（供主进程打开），每次按当前映射校验库内路径和 SHA-256，不接受客户端指定文件路径。
 - 同步结果中的 `pptxAcquisition` 与 `pptxPages` 表示获取方式和页数。实时检测和缓存差异共用本地判定。已映射的 `slides` 和 `pptx` 若只有 Markdown，投影 `pptxUpgrade`。已声明的附件缺失或为空时投影 `pptxMissing`，兼容旧版的原件链接。这两类都作为 `modified` 单独展示，不修改已同步时间，正文与 PPTX 附件共同提交后再次检测即可消除提示。在线幻灯片保留 `slides` 身份与 XML 正文，使用 `drive +export` 或已授权的完整截图，页数必须与 XML 一致。用户可在预览中通过 `POST /api/sync/refresh-pptx`（请求体为 `{ "objToken": "…" }`）重新获取。与 Excel 共用落盘保护，校验文件身份、版本及所属路径。
 - 改 header 字段必须同步两端，并保证 round-trip（`server/tests/sync-engine.test.ts` (d) 项用例是守护）。
 - 手工放进 `_custom/` 的带 `feishu_sync` 头文件由全量重建兜底纳管：`IndexScanner.reconcileCustomFolders`（注册含 md 的一级子目录，`ScanPolicy` 保留目录除外；`_custom/` 根散档不纳管）+ `LocalMapStore.backfillCustomFolders`（按 `local_rel_path` 最长前缀回填，候选行须 watched_root 为空）。

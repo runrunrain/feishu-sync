@@ -684,6 +684,10 @@ export interface DocumentContent {
   mdTruncated: boolean;
   csvTables: DocumentCsvTable[];
   /** Native sheet source; absent on historical CSV-only exports. */
+  presentation?: {
+    href: string; path: string; size: number; modifiedTime: string; pages: number;
+    mode: 'native' | 'preview-source' | 'read-reconstruction';
+  } | null;
   workbook?: { path: string; size: number; modifiedTime: string; mode?: 'native' | 'read-reconstruction' } | null;
   sheetStatus?: { acquisition: 'native' | 'read-reconstruction' | 'unknown-excel' | 'csv-fallback' | 'legacy-csv' | 'unavailable'; workbookMayBeOlder: boolean; syncedAt: string | null; cloudEditTime?: number | null; approximations: string[] } | null;
   /**
@@ -984,6 +988,7 @@ export interface DesktopAPI {
   openConfigFile: () => Promise<DesktopActionResult>;
   /** 在系统默认浏览器打开外部 URL（仅 http/https，与 electron/main.ts 白名单对应）。 */
   openExternal: (url: string) => Promise<DesktopActionResult>;
+  openPresentation?: (objToken: string) => Promise<DesktopActionResult>;
   /** 在系统文件管理器中定位并选中文件（绝对路径；父目录则直接打开）。 */
   revealInFolder: (absolutePath: string) => Promise<DesktopActionResult>;
   /** 界面缩放（layoutZoomLevel，夹在 -3..3）；高分屏文本模糊时微调。 */

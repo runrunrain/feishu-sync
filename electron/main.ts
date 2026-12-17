@@ -412,6 +412,28 @@ ipcMain.handle('desktop:open-config-file', async () => {
   return result ? { ok: false, code: 'open-config-file-failed', error: sanitizeDesktopError(result) } : { ok: true };
 });
 
+// 仅接受文档标识，由受桌面令牌保护的后端解析并校验当前映射的 PPTX。
+ipcMain.handle('desktop:open-presentation', async (event, objToken: unknown) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame
+    || typeof objToken !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(objToken) || !startedServer || !desktopApiToken) {
+    return { ok: false, code: 'invalid-presentation', error: '无法确认 PPTX 文档。' };
+  }
+  try {
+    const response = await fetch(`${startedServer.url}/api/mapping/presentation/${objToken}/location`, {
+      headers: { [DESKTOP_TOKEN_HEADER]: desktopApiToken }, redirect: 'error', signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error('PPTX 缺失或已更改，请重新获取。');
+    const { path: target } = await response.json() as { path: string };
+    if (!path.isAbsolute(target) || !/^presentation-[a-f0-9]{64}\.pptx$/.test(path.basename(target))
+      || await fs.promises.realpath(target) !== target) throw new Error('PPTX 文件路径已变化，请重新载入。');
+    const message = await shell.openPath(target);
+    if (message) throw new Error('请安装 PowerPoint 或 WPS，也可以另存 PPTX 后打开。');
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, code: 'open-presentation-failed', error: sanitizeDesktopError(error) };
+  }
+});
+
 ipcMain.handle('desktop:reveal-in-folder', async (_event, targetPath: unknown) => {
   // 2026-09 修复：「在文件夹中打开」此前误用 open-data-directory（打开
   // 数据目录而非文档所在目录）。showItemInFolder 在 Win 资源管理器/

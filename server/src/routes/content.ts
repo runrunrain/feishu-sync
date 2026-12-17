@@ -17,6 +17,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
+import { resolvePresentation, presentationImages, readPresentationImage } from '../modules/presentation-preview.js';
 import { MAX_WORKBOOK_BYTES, readWorkbookPreview, workbookPathForMarkdown } from '../modules/sheet-workbook.js';
 import {
   resolveAbsolute,
@@ -104,6 +105,41 @@ export function readTextCapped(
 }
 
 export const contentRoutes = new Hono();
+
+async function findPresentation(deps: ContentDependencies, objToken: string) {
+  const root = deps.configManager.getConfig()?.knowledgeBaseRoot;
+  const doc = deps.localMapStore.getDocumentByObjToken(objToken);
+  if (!root || !doc || isDeletedSource(deps, doc) || !['pptx', 'slides'].includes(doc.objType)) return null;
+  const md = doc.localMdPath || doc.localRelPath || recoverLocalDocument(root, doc, { allowAnyState: true });
+  if (!md) return null;
+  return resolvePresentation(root, md, objToken).catch(() => null);
+}
+
+// 每次按当前映射复核，页面及主进程均不能传入文件系统路径。
+contentRoutes.get('/api/mapping/presentation/:objToken/:action', async (c) => {
+  const action = c.req.param('action');
+  if (!['location', 'file', 'page'].includes(action)) return c.notFound();
+  const doc = await findPresentation(getDeps(c), c.req.param('objToken'));
+  if (!doc) return c.json({ error: 'presentation_not_found', message: '本地 PPTX 缺失或已更改，请重新获取。' }, 404);
+  const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+  if (action === 'location') return c.json({ path: doc.real }, 200, headers);
+  if (action === 'file') {
+    return new Response(new Uint8Array(await fs.promises.readFile(doc.real)), {
+      headers: { ...headers, 'Content-Type': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        'Content-Disposition': 'attachment; filename="presentation.pptx"' },
+    });
+  }
+  const page = c.req.query('number') ?? '';
+  if (doc.info.mode !== 'read-reconstruction' || !/^[1-9]\d{0,2}$/.test(page)) return c.notFound();
+  try {
+    const image = (await presentationImages(doc.real))[Number(page) - 1];
+    if (!image) return c.notFound();
+    const { bytes, mime } = await readPresentationImage(image);
+    return new Response(new Uint8Array(bytes), { headers: { ...headers, 'Content-Type': mime } });
+  } catch {
+    return c.json({ error: 'presentation_preview_failed', message: '无法读取该页，请在本机打开 PPTX。' }, 422);
+  }
+});
 
 /** The index chooses the workbook. A caller cannot provide an arbitrary path. */
 function findWorkbook(deps: ContentDependencies, objToken: string) {
@@ -364,6 +400,10 @@ contentRoutes.get('/api/mapping/content/:objToken', async (c) => {
       }).out;
     })();
 
+    const deck = doc.objType === 'slides' || doc.objType === 'pptx'
+      ? await findPresentation({ localMapStore, configManager }, objToken) : null;
+    const pages = deck?.info.mode === 'read-reconstruction'
+      ? await presentationImages(deck.real).then((images) => images.length).catch(() => 0) : 0;
     const workbook = findWorkbook({ localMapStore, configManager }, objToken);
     const fallback = /^\s+source_acquisition:\s*"csv-fallback"\s*$/m.test(mdContent?.slice(0, 16384) ?? '');
     let approximations: string[] = [];
@@ -388,6 +428,7 @@ contentRoutes.get('/api/mapping/content/:objToken', async (c) => {
       csvTables,
       referencedBy,
       references,
+      presentation: deck ? { ...deck.info, pages } : null,
       workbook: workbook ? { path: workbook.path, size: workbook.size, modifiedTime: workbook.modifiedTime, mode: workbook.mode } : null,
       sheetStatus: doc.objType === 'sheet' ? {
         acquisition: fallback ? 'csv-fallback' : workbook ? workbook.mode ?? 'unknown-excel' : csvTables.length ? 'legacy-csv' : 'unavailable',

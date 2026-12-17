@@ -440,6 +440,7 @@ interface InlineContext {
   resolveHref?: (href: string) => string | null;
   resolveImage?: (src: string) => string | null;
   onNavigateCsv?: (href: string) => boolean;
+  onNavigatePptx?: (href: string) => boolean;
   onNavigateDoc?: (href: string) => boolean;
   feishuHost?: string;
   /** 远程图片策略（见 AuthImageProps.remotePolicy）；默认 'auto' 保留旧行为。 */
@@ -500,7 +501,8 @@ export function renderInline(text: string, keyPrefix: string, ctx: InlineContext
             target={ctx.resolveHref && !isRemoteUrl(safeHref) || isCsv || (isDoc && ctx.onNavigateDoc) ? undefined : '_blank'}
             rel={isCsv || (isDoc && ctx.onNavigateDoc) ? undefined : 'noopener noreferrer'}
             onClick={(e) => {
-              const handled = isCsv ? ctx.onNavigateCsv?.(safeHref) : isDoc ? ctx.onNavigateDoc?.(safeHref) : false;
+              const handled = isCsv ? ctx.onNavigateCsv?.(safeHref) : isDoc ? ctx.onNavigateDoc?.(safeHref)
+                : ctx.onNavigatePptx?.(safeHref);
               if (handled) {
                 e.preventDefault();
                 e.stopPropagation();
@@ -631,7 +633,8 @@ export function renderInline(text: string, keyPrefix: string, ctx: InlineContext
             target={ctx.resolveHref && !isRemoteUrl(safeHref) || isCsv || (isDoc && ctx.onNavigateDoc) ? undefined : '_blank'}
             rel={isCsv || (isDoc && ctx.onNavigateDoc) ? undefined : 'noopener noreferrer'}
             onClick={(e) => {
-              const handled = isCsv ? ctx.onNavigateCsv?.(safeHref) : isDoc ? ctx.onNavigateDoc?.(safeHref) : false;
+              const handled = isCsv ? ctx.onNavigateCsv?.(safeHref) : isDoc ? ctx.onNavigateDoc?.(safeHref)
+                : ctx.onNavigatePptx?.(safeHref);
               if (handled) {
                 e.preventDefault();
                 e.stopPropagation();
@@ -1477,6 +1480,7 @@ interface MarkdownViewProps {
   baseDir?: string;
   /** 点击相对 .csv 链接时的拦截处理器：返回 true 表示已命中本地子表并阻止浏览器默认跳转。 */
   onNavigateCsv?: (href: string) => boolean;
+  onNavigatePptx?: (href: string) => boolean;
   /** 标准库阅读器按已发布目录切换相对 .md 链接，避免 Electron 把它解析到 app.asar。 */
   onNavigateDoc?: (href: string) => boolean;
   /** 飞书租户域名（如 "qcnbafdrjx7n.feishu.cn"），用于生成并打开 wiki 超链接。 */
@@ -1501,6 +1505,7 @@ export function MarkdownView({
   resolveImage,
   baseDir = '',
   onNavigateCsv,
+  onNavigatePptx,
   onNavigateDoc,
   feishuHost,
   resolveSyncedReferences = false,
@@ -1508,7 +1513,7 @@ export function MarkdownView({
   variant = 'preview',
 }: MarkdownViewProps) {
   const blocks = useMemo(() => parseBlocks(preprocess(content)), [content]);
-  const ctx: InlineContext = { baseDir, onNavigateCsv, onNavigateDoc, feishuHost, remoteImages, resolveSyncedReferences, resolveHref, resolveImage, staticMode, headingIds: new Map() };
+  const ctx: InlineContext = { baseDir, onNavigateCsv, onNavigatePptx, onNavigateDoc, feishuHost, remoteImages, resolveSyncedReferences, resolveHref, resolveImage, staticMode, headingIds: new Map() };
   return (
     <div className={`markdown-body ${variant === 'reading' ? 'markdown-reading' : 'markdown-preview'}`}>
       {blocks.map((b, i) => (

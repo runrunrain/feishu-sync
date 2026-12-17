@@ -77,6 +77,9 @@ const desktopApi: DesktopAPI = {
     return ipcRenderer.invoke('desktop:open-external', url);
   },
 
+  openPresentation: (objToken: string): Promise<DesktopActionResult> =>
+    ipcRenderer.invoke('desktop:open-presentation', objToken),
+
   revealInFolder: async (absolutePath: string): Promise<DesktopActionResult> => {
     return ipcRenderer.invoke('desktop:reveal-in-folder', absolutePath);
   },

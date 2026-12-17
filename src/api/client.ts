@@ -752,6 +752,14 @@ export async function getWorkbookPreview(objToken: string, sheet: number, signal
   });
 }
 
+export async function getPresentationBlob(objToken: string, page?: number, signal?: AbortSignal): Promise<Blob> {
+  const action = page === undefined ? 'file' : `page?number=${page}`;
+  const url = `${await getBaseUrl()}/api/mapping/presentation/${encodeURIComponent(objToken)}/${action}`;
+  const response = await fetch(url, { headers: await getApiHeaders(), signal });
+  if (!response.ok) throw new APIError('PPTX 读取失败，请重新获取或打开本地文件。', response.status);
+  return response.blob();
+}
+
 /** Authenticated download of the byte-for-byte archived workbook. */
 export async function getWorkbookBlob(objToken: string): Promise<Blob> {
   const headers = await getApiHeaders();
