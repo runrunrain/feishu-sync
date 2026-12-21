@@ -69,6 +69,8 @@ export interface OutputAssignment {
 
 /** ArtifactReceipt（§8）：已接受成果与重放结果。 */
 export interface ArtifactReceipt {
+  /** 账本内事件顺序，旧回执可缺省。 */
+  eventIndex?: number;
   artifactId: string;
   buildId: string;
   generation: number;
@@ -85,6 +87,7 @@ export type ReviewVerdict = 'pass' | 'needs_revision' | 'insufficient_material' 
 
 /** ReviewReceipt（§8）：独立审查及其有效范围。 */
 export interface ReviewReceipt {
+  eventIndex?: number;
   reviewId: string;
   buildId: string;
   generation: number;
@@ -910,6 +913,7 @@ export class BuildActorStore {
       idempotencyKey,
       payloadHash: input.payloadHash,
       result: { ...input.result, paths: input.paths },
+      eventIndex: this.events.length,
       createdAt: nowIso(),
     };
     this.receipts.set(idempotencyKey, receipt);
@@ -945,10 +949,11 @@ export class BuildActorStore {
     }
   }
 
-  recordReview(input: Omit<ReviewReceipt, 'reviewId' | 'buildId' | 'generation' | 'status' | 'staleReason' | 'createdAt'>): ReviewReceipt {
+  recordReview(input: Omit<ReviewReceipt, 'reviewId' | 'buildId' | 'generation' | 'status' | 'staleReason' | 'createdAt' | 'eventIndex'>): ReviewReceipt {
     const review: ReviewReceipt = {
       ...input,
       reviewId: `krev_${crypto.randomBytes(8).toString('hex')}`,
+      eventIndex: this.events.length,
       buildId: this.buildId,
       generation: this.generation,
       status: 'valid',
@@ -1088,14 +1093,18 @@ export class BuildActorStore {
    *   回执之后没有新的写入回执（修订尚未落地）。
    */
   dispatchBacklogSignal(): { pendingReview: number; pendingRevision: number } {
-    const lastWriteAt = new Map<string, string>();
+    // 同毫秒内可发生写入、审查和修订。优先依赖同一账本的追加顺序。
+    const precedes = (a: ArtifactReceipt, b: ArtifactReceipt | ReviewReceipt) =>
+      a.eventIndex !== undefined && b.eventIndex !== undefined
+        ? a.eventIndex < b.eventIndex : a.createdAt < b.createdAt;
+    const lastWrites = new Map<string, ArtifactReceipt>();
     for (const receipt of this.receipts.values()) {
       if (receipt.generation !== this.generation) continue;
       if (receipt.kind !== 'write_doc' && receipt.kind !== 'edit_doc') continue;
       for (const docPath of Array.isArray(receipt.result?.paths) ? receipt.result.paths : []) {
         if (typeof docPath !== 'string') continue;
-        const prior = lastWriteAt.get(docPath);
-        if (prior === undefined || receipt.createdAt > prior) lastWriteAt.set(docPath, receipt.createdAt);
+        const prior = lastWrites.get(docPath);
+        if (!prior || precedes(prior, receipt)) lastWrites.set(docPath, receipt);
       }
     }
     const reviewedPaths = new Set<string>();
@@ -1106,12 +1115,12 @@ export class BuildActorStore {
       for (const docPath of scopes) reviewedPaths.add(docPath);
       if (review.verdict !== 'needs_revision' && review.verdict !== 'fail') continue;
       for (const docPath of scopes) {
-        const lastWrite = lastWriteAt.get(docPath);
-        if (lastWrite === undefined || lastWrite < review.createdAt) revisionPaths.add(docPath);
+        const lastWrite = lastWrites.get(docPath);
+        if (!lastWrite || precedes(lastWrite, review)) revisionPaths.add(docPath);
       }
     }
     let pendingReview = 0;
-    for (const docPath of lastWriteAt.keys()) {
+    for (const docPath of lastWrites.keys()) {
       if (reviewedPaths.has(docPath) || revisionPaths.has(docPath)) continue;
       pendingReview += 1;
     }

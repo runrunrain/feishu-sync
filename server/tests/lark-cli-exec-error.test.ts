@@ -257,6 +257,23 @@ describe('execLarkCli config/not_configured classification (P0 regression)', () 
     expect(error.message).toContain('config init');
   });
 
+  it.each([true, false])('keeps verify=%s when 1.0.9 rejects --json', async (verify) => {
+    const calls: string[][] = [];
+    mocks.execFile.mockImplementation((...args: unknown[]) => {
+      const callback = args.at(-1) as (...values: unknown[]) => void;
+      calls.push(args[1] as string[]);
+      if (calls.length === 1) return callback(null, { stdout: 'lark-cli version 1.0.9', stderr: '' });
+      const stderr = calls.length === 2 ? 'Error: unknown flag: --json'
+        : '{"ok":false,"error":{"type":"config","message":"not configured"}}';
+      callback(Object.assign(new Error('Command failed'), { code: 1, stderr }));
+    });
+    expect(await makeClient().checkAuthReady({ verify })).toMatchObject({
+      ready: false, larkCliInstalled: true, error: expect.stringContaining('尚未完成初始配置'),
+    });
+    const flags = verify ? ['--verify'] : [];
+    expect(calls.slice(1)).toEqual([['auth', 'status', '--json', ...flags], ['auth', 'status', ...flags]]);
+  });
+
   it('checkAuthReady keeps larkCliVersion and surfaces setup guidance when not configured', async () => {
     // 端到端（真实 execLarkCli 链，仅 mock 最底层 execFile）：
     // 第 1 次 --version 成功，第 2 次 auth status 非零退出 + not_configured。

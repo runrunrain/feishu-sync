@@ -8326,7 +8326,9 @@ export class KbBuildService extends EventEmitter {
           const stat = fs.statSync(full, { throwIfNoEntry: false });
           return { name, full, mtimeMs: stat?.mtimeMs ?? 0 };
         })
-        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        // CURRENT 占一个保留名额，即使目录时间相同或系统时钟回拨。
+        .sort((a, b) => Number(b.name === current?.releaseId) - Number(a.name === current?.releaseId)
+          || b.mtimeMs - a.mtimeMs);
     } catch (error) {
       this.emit('log', `旧 release 目录扫描失败（跳过清理）：${error instanceof Error ? error.message : String(error)}`);
       return;

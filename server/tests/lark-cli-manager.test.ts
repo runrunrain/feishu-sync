@@ -537,6 +537,15 @@ describe('device auth flow', () => {
     expect(manager.hasPendingDeviceAuth()).toBe(false);
   });
 
+  it('guides unconfigured 1.0.9 users to initial setup', async () => {
+    const { manager } = createManager();
+    setExecHandler(() => ({ error: Object.assign(new Error('failed'), {
+      stderr: JSON.stringify({ ok: false, error: { type: 'config', message: 'not configured' } }),
+    }) }));
+    await expect(manager.startDeviceAuth()).rejects.toThrow('初始化 lark-cli 配置');
+    expect(manager.hasPendingDeviceAuth()).toBe(false);
+  });
+
   it.each(['stdout', 'stderr'] as const)('surfaces nonzero CLI errors from %s and allows retry', async (stream) => {
     const { manager } = createManager();
     const error = Object.assign(new Error('Command failed: lark-cli auth login secret-device-code'), {

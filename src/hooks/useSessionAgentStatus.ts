@@ -18,7 +18,9 @@ export function useSessionAgentStatus(session: AgentSessionDto | null, active: b
     if (!active) return;
     setStatus(null); void load(); const refresh = () => { void load(); };
     window.addEventListener(CONFIG_UPDATED_EVENT, refresh);
-    return () => { generation.current++; window.removeEventListener(CONFIG_UPDATED_EVENT, refresh); };
+    // Invalidate every request started while this effect was active, including manual refreshes.
+    const requests = generation;
+    return () => { requests.current++; window.removeEventListener(CONFIG_UPDATED_EVENT, refresh); };
   }, [active, model, load]);
   return { status, loading, unreachable, rechecking, recheck: () => load(true) };
 }

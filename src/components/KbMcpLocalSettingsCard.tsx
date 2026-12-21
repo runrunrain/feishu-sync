@@ -38,6 +38,7 @@ export function KbMcpLocalSettingsCard() {
   const selected = targets.find((item) => item.target === target);
   const manageable = selected?.state === 'installed' || selected?.state === 'needs_update';
   const canInstall = selected && ['not_installed', 'installed', 'needs_update', 'adoptable'].includes(selected.state) && info?.available;
+  const usesLocalBridge = target === 'agents' || target === 'codex' || target === 'antigravity';
   const usesWslBridge = target === 'claude-wsl' || target === 'codex-wsl' || target === 'codex-wsl-shared';
   const apply = async (action: 'install' | 'remove') => {
     setBusy(true); setFeedback(null);
@@ -77,6 +78,7 @@ export function KbMcpLocalSettingsCard() {
             <span>安装目标</span>
             <select aria-label="MCP 安装目标" value={target} disabled={busy} onChange={(event) => { setTarget(event.target.value as McpClientTarget); setFeedback(null); }} className="w-full rounded border border-line bg-paper px-2 py-2 text-sm text-ink">
               <option value="agents">.agents（兼容客户端）</option>
+              <option value="antigravity">Antigravity（用户级）</option>
               <option value="claude">Claude Code（用户级）</option>
               {targets.some((item) => item.target === 'claude-wsl') ? <option value="claude-wsl">Claude Code（WSL 默认环境）</option> : null}
               <option value="codex">Codex（用户级）</option>
@@ -98,7 +100,7 @@ export function KbMcpLocalSettingsCard() {
           {selected.message ? <p role="note" className="text-seal">{selected.message}</p> : null}
           {info && !info.available ? <p role="note" className="text-seal">本机 MCP 尚未开始监听，请稍后刷新。</p> : null}
         </div> : null}
-        <p>{target === 'agents' || target === 'codex' ? '通过本机桥接连接知识库。HTTP 会话过期后自动重连并重试一次。' : usesWslBridge ? '通过 Windows 桥接复用本机 HTTP。需启用 WSL 互操作与 Windows PATH。' : '已有受管理的配置会迁移到本机 HTTP。'}迁移或安装后，请重新启动对应客户端。</p>
+        <p>{usesLocalBridge ? '通过本机桥接连接知识库。HTTP 会话过期后自动重连并重试一次。' : usesWslBridge ? '通过 Windows 桥接复用本机 HTTP。需启用 WSL 互操作与 Windows PATH。' : '已有受管理的配置会迁移到本机 HTTP。'}迁移或安装后，请重新启动对应客户端。</p>
         {feedback ? <p role={feedback.error ? 'alert' : 'status'} className={feedback.error ? 'text-seal-2' : 'text-jade'}>{feedback.text}</p> : null}
         {!usesWslBridge && info?.snippet ? <details className="border-t border-line/60 pt-3">
           <summary className="cursor-pointer font-medium text-ink">手动配置</summary>

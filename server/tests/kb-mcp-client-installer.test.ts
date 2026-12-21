@@ -20,7 +20,7 @@ function fixture() {
   fs.mkdirSync(home); fs.mkdirSync(dataRoot);
   const info: KbMcpInfoDto = { available: true, command: 'app.exe', args: ['mcp.cjs', '--kb-root', 'old-root'], env: { ELECTRON_RUN_AS_NODE: '1' }, alternative: { command: 'node', args: [], note: '' }, snippet: '' };
   const installer = new McpClientInstaller({ homeDir: home, dataRoot, info: () => info });
-  return { root, home, dataRoot, info, installer, agents: path.join(home, '.agents', '.mcp.json'), claude: path.join(home, '.claude.json'), codex: path.join(home, '.codex', 'config.toml') };
+  return { root, home, dataRoot, info, installer, agents: path.join(home, '.agents', '.mcp.json'), claude: path.join(home, '.claude.json'), codex: path.join(home, '.codex', 'config.toml'), antigravity: path.join(home, '.gemini', 'config', 'mcp_config.json') };
 }
 function read(file: string) { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); }
 function wslFixture() {
@@ -197,7 +197,7 @@ describe('用户级 MCP 安装与清理', () => {
     });
     expect(installer.status().find(({ target }) => target === 'codex')?.state).toBe('needs_update');
     installer.migrateManaged();
-    expect(installer.status().map(({ state }) => state)).toEqual(['installed', 'installed', 'installed']);
+    expect(installer.status().map(({ state }) => state)).toEqual(['installed', 'installed', 'installed', 'not_installed']);
     expect(read(f.agents).mcpServers['feishu-kb']).toEqual({
       type: 'stdio', command: 'bridge', args: ['fixture.cjs'], env: { FEISHU_SYNC_MCP_INSTALL_ID: expect.any(String) },
     });
@@ -271,6 +271,77 @@ describe('用户级 MCP 安装与清理', () => {
     expect(f.installer.status().find((item) => item.target === 'codex')?.state).toBe('modified');
     expect(() => f.installer.remove('codex')).toThrow();
     expect(fs.readFileSync(f.codex, 'utf8')).toBe(modified);
+  });
+
+  it('Antigravity 支持空文件初始化、无 type 桥接迁移与清理', () => {
+    const f = fixture();
+    fs.mkdirSync(path.dirname(f.antigravity), { recursive: true });
+    fs.writeFileSync(f.antigravity, '');
+    const httpInfo: KbMcpInfoDto = { available: true, url: 'http://127.0.0.1:47392/mcp', headers: { Authorization: 'Bearer fixture-only' }, snippet: '' };
+    const bridgeSpy = vi.spyOn(localBridge, 'localMcpBridgeEntry').mockReturnValue({
+      command: 'cmd.exe',
+      args: ['/d', '/v:on', '/c', '!FEISHU_SYNC_BRIDGE_SHIM!'],
+      env: { FEISHU_SYNC_BRIDGE_SHIM: 'C:\\app\\kb-mcp-wsl.cmd', FEISHU_SYNC_BRIDGE_PORT: '47392' },
+    });
+    const installer = new McpClientInstaller({ homeDir: f.home, dataRoot: f.dataRoot, info: () => httpInfo });
+    expect(installer.status().find(({ target }) => target === 'antigravity')).toMatchObject({ state: 'not_installed', path: f.antigravity });
+    expect(installer.install('antigravity')).toMatchObject({ state: 'installed', path: f.antigravity });
+    const installed = read(f.antigravity).mcpServers['feishu-kb'];
+    expect(installed).not.toHaveProperty('type');
+    expect(installed).toEqual({
+      command: 'cmd.exe',
+      args: ['/d', '/v:on', '/c', '!FEISHU_SYNC_BRIDGE_SHIM!'],
+      env: { FEISHU_SYNC_BRIDGE_SHIM: 'C:\\app\\kb-mcp-wsl.cmd', FEISHU_SYNC_BRIDGE_PORT: '47392', FEISHU_SYNC_MCP_INSTALL_ID: expect.any(String) },
+    });
+    expect(JSON.stringify(installed)).not.toContain('fixture-only');
+    const installId = installed.env.FEISHU_SYNC_MCP_INSTALL_ID;
+    bridgeSpy.mockReturnValue({
+      command: 'cmd.exe',
+      args: ['/d', '/v:on', '/c', '!FEISHU_SYNC_BRIDGE_SHIM!'],
+      env: { FEISHU_SYNC_BRIDGE_SHIM: 'C:\\updated\\kb-mcp-wsl.cmd', FEISHU_SYNC_BRIDGE_PORT: '47392' },
+    });
+    expect(installer.status().find(({ target }) => target === 'antigravity')?.state).toBe('needs_update');
+    installer.migrateManaged();
+    expect(installer.status().find(({ target }) => target === 'antigravity')?.state).toBe('installed');
+    expect(read(f.antigravity).mcpServers['feishu-kb'].env).toEqual({
+      FEISHU_SYNC_BRIDGE_SHIM: 'C:\\updated\\kb-mcp-wsl.cmd',
+      FEISHU_SYNC_BRIDGE_PORT: '47392',
+      FEISHU_SYNC_MCP_INSTALL_ID: installId,
+    });
+    expect(installer.remove('antigravity').state).toBe('not_installed');
+    expect(read(f.antigravity)).toEqual({});
+  });
+
+  it('Antigravity 创建嵌套目录、保留其他服务并拒绝冲突或非安全路径', () => {
+    const f = fixture();
+    expect(f.installer.status().find(({ target }) => target === 'antigravity')?.state).toBe('not_installed');
+    expect(fs.existsSync(path.join(f.home, '.gemini'))).toBe(false);
+    expect(f.installer.install('antigravity')).toMatchObject({ state: 'installed', path: f.antigravity });
+    expect(read(f.antigravity).mcpServers['feishu-kb']).not.toHaveProperty('type');
+    expect(f.installer.remove('antigravity').state).toBe('not_installed');
+    const existing = { mcpServers: { 'sqlite-helper': { command: 'sqlite-mcp' } } };
+    fs.writeFileSync(f.antigravity, JSON.stringify(existing));
+    expect(f.installer.install('antigravity').state).toBe('installed');
+    expect(read(f.antigravity).mcpServers['sqlite-helper']).toEqual(existing.mcpServers['sqlite-helper']);
+    expect(f.installer.remove('antigravity').state).toBe('not_installed');
+    expect(read(f.antigravity)).toEqual(existing);
+
+    const conflict = '{"mcpServers":{"feishu-kb":{"command":"manual"}}}';
+    fs.writeFileSync(f.antigravity, conflict);
+    expect(f.installer.status().find(({ target }) => target === 'antigravity')?.state).toBe('conflict');
+    expect(() => f.installer.install('antigravity')).toThrow(/已有同名配置/);
+    expect(() => f.installer.remove('antigravity')).toThrow(/已有同名配置/);
+    expect(fs.readFileSync(f.antigravity, 'utf8')).toBe(conflict);
+
+    fs.writeFileSync(f.antigravity, '{bad');
+    expect(f.installer.status().find(({ target }) => target === 'antigravity')?.state).toBe('invalid');
+    expect(() => f.installer.install('antigravity')).toThrow(/有效的 JSON/);
+    expect(fs.readFileSync(f.antigravity, 'utf8')).toBe('{bad');
+
+    const unsafe = fixture();
+    fs.writeFileSync(path.join(unsafe.home, '.gemini'), 'not-a-directory');
+    expect(unsafe.installer.status().find(({ target }) => target === 'antigravity')?.state).toBe('invalid');
+    expect(() => unsafe.installer.install('antigravity')).toThrow(/普通目录/);
   });
 
   it('用户在应用创建的 MCP 容器中新增条目后，清理保留该容器和新增条目', () => {
@@ -414,7 +485,7 @@ describe('用户级 MCP 安装与清理', () => {
   it('用户目录不可用时安装功能报错，但不会阻止服务构造', () => {
     const f = fixture();
     const installer = new McpClientInstaller({ homeDir: path.join(f.root, 'missing-home'), dataRoot: f.dataRoot, info: () => f.info });
-    expect(installer.status().map((item) => item.state)).toEqual(['invalid', 'invalid', 'invalid']);
+    expect(installer.status().map((item) => item.state)).toEqual(['invalid', 'invalid', 'invalid', 'invalid']);
     expect(() => installer.install('claude')).toThrow(/用户目录不可用/);
   });
 
@@ -452,5 +523,9 @@ describe('MCP 安装路由权限', () => {
     expect(fs.existsSync(f.claude)).toBe(false);
     expect((await post({ target: 'claude' }, { 'X-Desktop-Token': 'desktop-secret' })).status).toBe(200);
     expect(read(f.claude).mcpServers['feishu-kb'].command).toBe('app.exe');
+    const agyRes = await post({ target: 'antigravity' }, { 'X-Desktop-Token': 'desktop-secret' });
+    expect(agyRes.status).toBe(200);
+    expect(await agyRes.json()).toMatchObject({ target: 'antigravity', state: 'installed' });
+    expect(read(f.antigravity).mcpServers['feishu-kb'].command).toBe('app.exe');
   });
 });

@@ -29,6 +29,7 @@ import path from 'node:path';
 import { promisify } from 'util';
 import {
   buildLarkCliEnvironment,
+  LARK_CLI_SETUP_MESSAGE,
   findExecutableOnPath,
   getNodeRuntimeCandidateDirectories,
   missingLarkScopes,
@@ -392,7 +393,10 @@ export function parseLenientDeviceAuthJson(raw: string): Record<string, unknown>
  * 这类误导性兜底文案。
  */
 export function extractUpstreamAuthErrorMessage(parsed: Record<string, unknown>): string {
-  const error = parsed.error as { message?: unknown } | undefined;
+  const error = parsed.error as { message?: unknown; subtype?: unknown } | undefined;
+  if (error?.subtype === 'not_configured' || error?.message === 'not configured') {
+    return LARK_CLI_SETUP_MESSAGE;
+  }
   if (error && typeof error === 'object' && typeof error.message === 'string'
     && error.message.trim().length > 0) {
     return error.message.trim();

@@ -190,7 +190,7 @@ Excel 可使用 `raw_list_sheets`、`raw_search_sheet` 和 `raw_read_sheet` 获�
 - 变更清单的 `removed` 只说明本版不再包含原路径。构建明确声明合并时记录 `mergedInto`；历史版本未记录时返回 `null`，不根据共享源或相似标题猜测去向。合并去向的声明入口按粒度区分：文档级 `mergedInto` 目前仅由旧批处理（legacy）编排的 `kb_finish.docMerges` 声明；默认的 Pi 编排经 `kb_edit_doc.objectMerges` 与 `build_register_migrations` 登记的是知识对象迁移，属对象级记录，不填充文档级 `mergedInto`。构建编排详见 [build-orchestration.md](build-orchestration.md)，命令行命令见 [cli-reference.md](cli-reference.md)。
 - 路径不存在时，`kb_not_found.suggestions` 返回最多五个近似路径供重试，不会自动替换目标。没有合理候选时仍为空。
 
-在「设置 → Agent 标准库 → 知识库共享 → 本机 MCP 安装」选择 Codex、Claude Code 或 .agents 兼容客户端并安装，也可复制连接片段手动配置。应用会迁移自身安装且未被修改的旧条目。安装或迁移后，重新启动对应客户端以加载新配置。
+在「设置 → Agent 标准库 → 知识库共享 → 本机 MCP 安装」选择 Antigravity、Codex、Claude Code 或 .agents 兼容客户端并安装，也可复制连接片段手动配置。应用会迁移自身安装且未被修改的旧条目。安装或迁移后，重新启动对应客户端以加载新配置。
 
 | 工具 | 用途 |
 |---|---|

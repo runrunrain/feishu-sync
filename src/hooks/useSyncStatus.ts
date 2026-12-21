@@ -72,9 +72,8 @@ export function useSyncStatus(options: UseSyncStatusOptions = {}): SyncStatusDat
   const watchedRootUrls = config?.watchedRootUrls ?? [];
   const pollIntervalMinutes = config?.pollIntervalMinutes ?? 30;
 
-  // Stable signature for the effect; joins valid URLs so adding/removing a
-  // root triggers a refetch while unrelated config changes do not.
-  const watchedKey = watchedRootUrls.filter(isUsableWikiUrl).join('|');
+  // Capture the valid URLs by value so equivalent config reloads don't refetch.
+  const watchedKey = JSON.stringify(watchedRootUrls.filter(isUsableWikiUrl));
 
   const [status, setStatus] = useState<SyncStatusData>({
     pendingCount: 0,
@@ -84,7 +83,7 @@ export function useSyncStatus(options: UseSyncStatusOptions = {}): SyncStatusDat
   });
 
   const refresh = useCallback(async () => {
-    const validUrls = watchedRootUrls.filter(isUsableWikiUrl);
+    const validUrls: string[] = JSON.parse(watchedKey);
     if (validUrls.length === 0) {
       setStatus({
         pendingCount: 0,

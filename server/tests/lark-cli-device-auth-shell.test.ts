@@ -29,8 +29,10 @@ if (args.includes('--no-wait')) {
   console.log(JSON.stringify({ event: 'authorization_complete', user_open_id: 'ou-test' }));
 }
 `);
+      // cmd.exe 按系统代码页读取批处理。使用 ASCII 和运行时展开的目录，
+      // 避免中文用户名在 UTF-8 脚本中被误解码，同时保留真实的参数传递。
       fs.writeFileSync(shim, process.platform === 'win32'
-        ? `@"${process.execPath}" "${script}" %*\r\n`
+        ? `@node "%~dp0fake-cli.cjs" %*\r\n`
         : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`,
       { mode: 0o755 });
       let authorized = false;

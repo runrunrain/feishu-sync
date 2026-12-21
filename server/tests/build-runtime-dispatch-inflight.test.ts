@@ -12,7 +12,7 @@
  * - BuildActorStore.dispatchBacklogSignal：待审/待修订推导与修订落地收敛。
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -163,7 +163,9 @@ describe('BuildActorStore.dispatchBacklogSignal', () => {
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'wpA-backlog-'));
   const store = new BuildActorStore({ buildId: 'b_backlog', stagingRoot: staging, generation: 1 });
 
-  it('无写入 → 无积压；写入后未审 → 待审；needs_revision 未修订 → 待修订；修订落地 → 收敛', () => {
+  it('同一毫秒内写入、审查和修订按回执顺序推进积压状态', ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => { vi.useRealTimers(); });
     expect(store.dispatchBacklogSignal()).toEqual({ pendingReview: 0, pendingRevision: 0 });
     store.registerTaskCreation({ nativeTaskId: 'author-1', requestedRole: 'luban' });
     store.recordReceipt({

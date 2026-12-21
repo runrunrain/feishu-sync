@@ -10,7 +10,7 @@ import type { KbMcpInfoDto } from '../types/agent-knowledge.js';
 import { localMcpBridgeEntry, sharedBridgeHotfixEntry } from './local-mcp-bridge-entry.js';
 import { WSL_CONFIG_FILES, type WslMcpClient, type WslMcpLocation, type WslMcpSupport } from './wsl-mcp-install.js';
 
-export const MCP_CLIENT_TARGETS = ['agents', 'claude', 'codex', 'claude-wsl', 'codex-wsl', 'codex-wsl-shared'] as const;
+export const MCP_CLIENT_TARGETS = ['agents', 'claude', 'codex', 'antigravity', 'claude-wsl', 'codex-wsl', 'codex-wsl-shared'] as const;
 export type McpClientTarget = typeof MCP_CLIENT_TARGETS[number];
 export type McpInstallState = 'not_installed' | 'installed' | 'needs_update' | 'adoptable' | 'conflict' | 'modified' | 'invalid';
 export interface McpInstallStatus { target: McpClientTarget; path: string; state: McpInstallState; message?: string }
@@ -118,9 +118,10 @@ function replace(file: string, before: Snapshot, text: string | null): void {
 function countProperty(node: JsonNode | undefined, key: string): number {
   return node?.children?.filter((child) => child.type === 'property' && child.children?.[0]?.value === key).length ?? 0;
 }
-function parseConfig(before: Snapshot): { text: string; bom: string; data: Record<string, unknown>; servers: Record<string, unknown> } {
+function parseConfig(before: Snapshot, allowEmpty = false): { text: string; bom: string; data: Record<string, unknown>; servers: Record<string, unknown> } {
   const bom = before.exists && before.text.startsWith('\uFEFF') ? '\uFEFF' : '';
-  const text = before.exists ? before.text.slice(bom.length) : '{}\n';
+  const raw = before.exists ? before.text.slice(bom.length) : '';
+  const text = !before.exists || (allowEmpty && raw.trim() === '') ? '{}\n' : raw;
   let data: unknown;
   try { data = JSON.parse(text); } catch { return problem('invalid_json', '配置文件不是有效的 JSON；请修复后重试，原文件未修改。'); }
   if (!object(data) || (data.mcpServers !== undefined && !object(data.mcpServers))) {
@@ -227,7 +228,8 @@ export class McpClientInstaller {
     if (target === 'agents') return { file: path.join(this.home, '.agents', '.mcp.json') };
     if (target === 'claude') return { file: path.join(this.home, '.claude.json') };
     if (target === 'codex') return { file: path.join(this.home, '.codex', 'config.toml') };
-    return problem('invalid_target', '请选择 .agents、Claude Code 或 Codex。');
+    if (target === 'antigravity') return { file: path.join(this.home, '.gemini', 'config', 'mcp_config.json') };
+    return problem('invalid_target', '请选择 .agents、Antigravity、Claude Code 或 Codex。');
   }
   private checkTargetDirectory(target: McpClientTarget, create: boolean, file: string): void {
     try {
@@ -237,13 +239,18 @@ export class McpClientInstaller {
       return problem('home_unavailable', '用户目录不可用，请检查后重试。');
     }
     if (target === 'claude') return;
-    const dir = path.dirname(file);
-    try {
-      const stat = fs.lstatSync(dir);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) return problem('unsafe_directory', '客户端配置目录不是安全的普通目录，请手动检查。');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      if (create) fs.mkdirSync(dir, { mode: 0o700 });
+    const dirs = target === 'antigravity'
+      ? [path.join(this.home, '.gemini'), path.join(this.home, '.gemini', 'config')]
+      : [path.dirname(file)];
+    for (const dir of dirs) {
+      try {
+        const stat = fs.lstatSync(dir);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) return problem('unsafe_directory', '客户端配置目录不是安全的普通目录，请手动检查。');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        if (!create) return;
+        fs.mkdirSync(dir, { mode: 0o700 });
+      }
     }
   }
   private registry(): { before: Snapshot; data: Registry } {
@@ -276,7 +283,7 @@ export class McpClientInstaller {
       }
     }
     if ('url' in info) {
-      if (target === 'agents' || target === 'codex') {
+      if (target === 'agents' || target === 'codex' || target === 'antigravity') {
         try {
           const bridge = localMcpBridgeEntry(info, this.options.dataRoot);
           return { ...(target === 'agents' ? { type: 'stdio' } : {}), ...bridge, env: { ...bridge.env, FEISHU_SYNC_MCP_INSTALL_ID: installId } };
@@ -316,7 +323,7 @@ export class McpClientInstaller {
     try {
       file = (location ?? this.targetLocation(target, registry.entries[target])).file;
       this.checkTargetDirectory(target, false, file);
-      const parsed = isCodex(target) ? parseCodex(snapshot(file)) : parseConfig(snapshot(file));
+      const parsed = isCodex(target) ? parseCodex(snapshot(file)) : parseConfig(snapshot(file), target === 'antigravity');
       const current = parsed.servers[serverName(target)];
       if (current === undefined) return { target, path: file, state: 'not_installed' };
       const owned = registry.entries[target];
@@ -339,7 +346,7 @@ export class McpClientInstaller {
   migrateManaged(): void {
     const registry = this.registry().data;
     const info = this.options.info();
-    const targets: McpClientTarget[] = ['agents', 'claude', 'codex'];
+    const targets: McpClientTarget[] = ['agents', 'claude', 'codex', 'antigravity'];
     // Merely starting the desktop app must not start an unused WSL distribution.
     if (this.options.wsl) {
       for (const target of ['claude-wsl', 'codex-wsl', 'codex-wsl-shared'] as const) {
@@ -364,7 +371,7 @@ export class McpClientInstaller {
     }
     this.checkTargetDirectory(target, !(location.wsl && isWslUnc(file) && this.options.wsl?.replace), file);
     const before = snapshot(file);
-    const parsed = isCodex(target) ? parseCodex(before) : parseConfig(before);
+    const parsed = isCodex(target) ? parseCodex(before) : parseConfig(before, target === 'antigravity');
     // Recheck after directory creation so a newly created user entry is never overwritten.
     const present = parsed.servers[serverName(target)];
     const owned = registry.data.entries[target];
@@ -389,7 +396,7 @@ export class McpClientInstaller {
     const owned = registry.data.entries[target];
     if (!owned || owned.path !== file) return state;
     const before = snapshot(file);
-    const parsed = isCodex(target) ? parseCodex(before) : parseConfig(before);
+    const parsed = isCodex(target) ? parseCodex(before) : parseConfig(before, target === 'antigravity');
     const current = parsed.servers[serverName(target)];
     if (current !== undefined && !this.matchesOwnedEntry(target, current, owned, info)) return problem('concurrent_change', '配置刚刚发生变化，请刷新后重试。');
     let nextText = before.text;

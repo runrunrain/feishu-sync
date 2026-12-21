@@ -374,7 +374,7 @@ export function NodeTreeView({
       }
       return next;
     });
-  }, [nodes, displayNodes, tree]);
+  }, [nodes, displayNodes, tree, roots]);
 
   // Filter + search match set
   const matchedTokens = useMemo(() => {

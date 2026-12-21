@@ -465,7 +465,15 @@ describe('发布原子性与对账（§6.5 publishing / §5.3）', () => {
       [entry('tok2', 's2.md', computeSourceHash(path.join(kbRoot, 's2.md'), []))],
       { knowledgeBaseRoot: kbRoot },
     );
+    const releasesDir = path.join(outputRoot, 'releases');
     for (let i = 2; i <= 5; i += 1) {
+      if (i === 5) {
+        // 模拟时钟回拨，旧版目录时间全部晚于即将发布的 CURRENT。
+        const future = new Date(Date.now() + 60_000);
+        for (const name of fs.readdirSync(releasesDir)) {
+          fs.utimesSync(path.join(releasesDir, name), future, future);
+        }
+      }
       const stagingRoot = stageReleaseFiles(`b_r${i}`, [
         { path: `第${i}版.md`, docId: `kd_r${i}`, sources: ['tok2'], body: `v${i}` },
       ]);
@@ -475,9 +483,8 @@ describe('发布原子性与对账（§6.5 publishing / §5.3）', () => {
         retainReleasesOverride: 2,
       });
     }
-    const releasesDir = path.join(outputRoot, 'releases');
     const remaining = fs.readdirSync(releasesDir).sort();
-    expect(remaining.length).toBeLessThanOrEqual(2);
+    expect(remaining).toHaveLength(2);
     const pointer = new StandardKbStore(outputRoot).readCurrent();
     expect(remaining).toContain(pointer!.releaseId);
   });

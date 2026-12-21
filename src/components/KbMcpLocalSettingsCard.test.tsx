@@ -16,6 +16,7 @@ const targets: McpInstallStatus[] = [
   { target: 'claude', path: '/home/user/.claude.json', state: 'not_installed' },
   { target: 'claude-wsl', path: '/home/wsl/.claude.json', state: 'adoptable' },
   { target: 'codex', path: '/home/user/.codex/config.toml', state: 'not_installed' },
+  { target: 'antigravity', path: '/home/user/.gemini/config/mcp_config.json', state: 'not_installed' },
   { target: 'codex-wsl', path: '/home/wsl/.codex/config.toml', state: 'not_installed' },
   { target: 'codex-wsl-shared', path: 'C:\\Users\\demo\\.codex\\config.toml', state: 'not_installed' },
 ];
@@ -76,6 +77,26 @@ it('可为 WSL 桌面会话选择与 Windows 共用的配置', async () => {
     await act(async () => install.click());
     expect(api.install).toHaveBeenCalledWith('codex-wsl-shared');
     expect(container.textContent).toContain('安装完成');
+  } finally { act(() => root.unmount()); container.remove(); }
+});
+
+it('可选择 Antigravity 并通过本机桥接安装与清理', async () => {
+  const container = document.createElement('div'); document.body.append(container);
+  const root = createRoot(container);
+  const button = (label: string) => [...container.querySelectorAll('button')].find((item) => item.textContent === label)!;
+  try {
+    await act(async () => root.render(<KbMcpLocalSettingsCard />));
+    const select = container.querySelector<HTMLSelectElement>('[aria-label="MCP 安装目标"]')!;
+    await act(async () => { select.value = 'antigravity'; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(container.textContent).toContain('/home/user/.gemini/config/mcp_config.json');
+    expect(container.textContent).toContain('通过本机桥接连接知识库');
+    await act(async () => button('一键安装').click());
+    expect(api.install).toHaveBeenCalledWith('antigravity');
+    expect(container.textContent).toContain('已安装');
+    expect(container.textContent).toContain('安装完成');
+    await act(async () => button('清理').click());
+    expect(api.remove).toHaveBeenCalledWith('antigravity');
+    expect(container.textContent).toContain('已清理');
   } finally { act(() => root.unmount()); container.remove(); }
 });
 

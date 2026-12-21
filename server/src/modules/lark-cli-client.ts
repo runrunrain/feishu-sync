@@ -62,6 +62,10 @@ export function quoteWindowsShellArguments(
 }
 import type { LarkCliNodeInfo, LarkCliConfig } from '../types/index.js';
 
+/** 前端通过“尚未完成初始配置”识别初始化引导。 */
+export const LARK_CLI_SETUP_MESSAGE =
+  'lark-cli 已安装但尚未完成初始配置，请在飞书认证页点击「初始化 lark-cli 配置」，或执行 lark-cli config init --new，在浏览器完成配置后重新检测并认证。';
+
 /** 仅 executable_missing 触发安装引导，不能从解析错误等文案推断。 */
 export const LARK_CLI_NOT_FOUND_MESSAGE =
   '未找到 lark-cli。请在「设置 → 飞书认证」中安装，或检查 PATH。';
@@ -1396,7 +1400,13 @@ export class LarkCliClient {
 
       // 2. Check authentication status
       const verify = options.verify !== false;
-      const statusResult = await this.execute(['auth', 'status', '--json', ...(verify ? ['--verify'] : [])], 'auth');
+      const verification = verify ? ['--verify'] : [];
+      const statusResult = await this.execute(['auth', 'status', '--json', ...verification], 'auth')
+        .catch((error: unknown) => {
+          // 1.0.9 的 status 默认输出 JSON，但只有 login 接受 --json。
+          if (!(error instanceof LarkCliError) || !/unknown flag:\s*--json\b/i.test(error.message)) throw error;
+          return this.execute(['auth', 'status', ...verification], 'auth');
+        });
       if (!statusResult.data || !statusResult.data.identity) {
         return {
           ready: false,
@@ -1961,7 +1971,7 @@ export class LarkCliClient {
     // config init，防止用户被「执行失败」吓到却得不到下一步指引。
     if (/(?:not_configured|"type"\s*:\s*"config")/i.test(message)) {
       return new LarkCliError(
-        'lark-cli 已安装但尚未完成初始配置：请在终端执行 lark-cli config init --new（它会输出一个验证 URL，在浏览器打开完成配置），然后回到应用重新检测并认证',
+        LARK_CLI_SETUP_MESSAGE,
         'auth',
         false,
         upstreamCode,
