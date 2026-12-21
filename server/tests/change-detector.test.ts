@@ -1412,9 +1412,13 @@ describe('ChangeDetector.detectChanges result cache (sync-state-timeout-fix)', (
     expect(store.missCalls).toEqual([]);
   });
 
-  it('skips fast added-discovery when the topology BFS is incomplete (fail-closed)', async () => {
+  it('does not unlock a hidden placeholder from Drive metadata alone when root listing fails', async () => {
     const store = new MockLocalMapStore();
     const rootUrl = 'https://qcnbafdrjx7n.feishu.cn/wiki/rootA';
+    store.rows.set('hidden', makeLocal({
+      objToken: 'hidden', wikiNodeToken: 'hiddenNode', watchedRootId: 'rootA', watchedRootUrl: rootUrl,
+      status: 'placeholder', syncState: 'restricted', localMdPath: '', syncedObjEditTime: null,
+    }));
     store.rows.set('doc-A', makeLocal({
       objToken: 'doc-A',
       wikiNodeToken: 'node-A',
@@ -1456,6 +1460,8 @@ describe('ChangeDetector.detectChanges result cache (sync-state-timeout-fix)', (
     expect(result.changed).toBe(false);
     expect(result.changedDocuments).toEqual([]);
     expect(store.rows.get('doc-A')!.hasChild).toBe(true);
+    expect(store.rows.get('hidden')?.syncState).toBe('restricted');
+    expect(result.failedNodeTokens).toContain('rootA');
     expect(store.missCalls).toEqual([]);
   });
 

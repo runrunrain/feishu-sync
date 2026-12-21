@@ -11,7 +11,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LocalMapStore } from '../src/modules/local-map-store.js';
+import { IndexScanner } from '../src/modules/index-scanner.js';
 import { ChangeDetector } from '../src/modules/change-detector.js';
+import { MappingService } from '../src/modules/mapping-service.js';
 import type { LarkCliClient } from '../src/modules/lark-cli-client.js';
 import type { DocumentRecord, LarkCliNodeInfo } from '../src/types/index.js';
 
@@ -45,6 +47,66 @@ function makeDocument(overrides: Partial<DocumentRecord> = {}): DocumentRecord {
 }
 
 describe('LocalMapStore runtime schema', () => {
+  it('reconnects a Git checkout across a renamed parent without moving files or importing cloud-only rows', async () => {
+    const db = createDatabasePath();
+    const kb = path.join(path.dirname(db), 'kb');
+    const store = new LocalMapStore(db);
+    store.initialize();
+    try {
+      const url = 'https://example.feishu.cn/wiki/root';
+      const config = { knowledgeBaseRoot: kb, watchedRoots: [{ id: 'root', url, enabled: true, localDir: '策划' }] };
+      const write = (file: string, id: string, wiki = id) => {
+        const target = path.join(kb, '策划', file);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, `<!--
+feishu_sync:
+  obj_token: obj${id}
+  obj_type: docx
+  original_link: https://example.feishu.cn/wiki/${id}
+  last_synced_modify_time: 2026-06-15T10:30:00Z
+${wiki ? '  wiki_node_token: ' + wiki : ''}
+-->
+# body`);
+        return target;
+      };
+      write('策划.md', 'root');
+      write('400/400.md', 'parent');
+      const file = write('400（请阅读）/子页.md', 'child', '');
+      const body = fs.readFileSync(file, 'utf8');
+      write('400（请阅读）/同名.md', 'other', 'different');
+      const node = (id: string, has_child = false) => ({
+        node_token: id, obj_token: 'obj' + id, space_id: 'space', has_child,
+        obj_type: 'docx', title: id === 'parent' ? '400（请阅读）' : id,
+      });
+      let offline = false;
+      const scanner = new IndexScanner({ localMapStore: store, config, larkCliClient: {
+        getNode: async () => node('root', true),
+        listWikiNodes: async ({ parentNodeToken }: { parentNodeToken: string }) => {
+          if (offline || parentNodeToken === 'blocked') throw new Error('unavailable');
+          return parentNodeToken === 'root'
+            ? [node('parent', true), node('blocked', true), { ...node('alias'), obj_token: 'objchild' }]
+            : [node('child'), node('other'), node('new')];
+        },
+      } });
+      await scanner.scanKnowledgeBase(kb);
+      expect(store.getAllDocuments()).toHaveLength(4);
+      expect(store.getDocumentByObjToken('objparent')).toMatchObject({ parentNodeToken: 'root', title: '400（请阅读）' });
+      expect(store.getDocumentByObjToken('objother')?.parentNodeToken).toBeNull();
+      expect(store.getDocumentByObjToken('objchild')).toMatchObject({
+        localMdPath: file, wikiNodeToken: 'child', parentNodeToken: 'parent', lastSeenAt: null,
+        syncedObjEditTime: Date.parse('2026-06-15T10:30:00Z') / 1000,
+      });
+      const tree = new MappingService(null as never, store, null as never).getTreeDetailed();
+      expect(tree.nodes).toContainEqual(expect.objectContaining({ wiki_node_token: 'child', parent_node_token: 'parent' }));
+      offline = true;
+      await scanner.scanKnowledgeBase(kb);
+      expect(store.getDocumentByObjToken('objchild')?.parentNodeToken).toBe('parent');
+      expect(fs.readFileSync(file, 'utf8')).toBe(body);
+    } finally {
+      store.close();
+    }
+  });
+
   it('migrates old agent sessions with local resources disabled and persists changes', () => {
     const dbPath = createDatabasePath();
     const initial = new LocalMapStore(dbPath);
@@ -326,6 +388,75 @@ describe('LocalMapStore runtime schema', () => {
     })).toMatchObject({ syncState: 'synced' });
     expect(store.listFeishuPending()).toHaveLength(0);
     store.close();
+  });
+
+  it.each([
+    { mode: 'fast', failSibling: false },
+    { mode: 'fast', failSibling: true },
+    { mode: 'full', failSibling: true },
+  ] as const)('discovers newly visible and reauthorized documents ($mode, failed branch=$failSibling)', async ({ mode, failSibling }) => {
+    const store = new LocalMapStore(createDatabasePath());
+    store.initialize();
+    const rootUrl = 'https://tenant.feishu.cn/wiki/root';
+    const node = (id: string, parent: string, hasChild = false): LarkCliNodeInfo => ({
+      node_token: id, obj_token: 'doc' + id, parent_node_token: parent, has_child: hasChild,
+      space_id: 'space', obj_type: 'docx', title: id, obj_edit_time: 100,
+    });
+    const root = node('root', '', true);
+    const denied = node('denied', 'root', true);
+    const folder = node('folder', 'root', true);
+    const children = Array.from({ length: 10 }, (_, i) => node('child' + i, 'folder'));
+    const hidden = node('hidden', 'folder');
+    let granted = false;
+    const lark = {
+      async listWikiNodes({ parentNodeToken }: { parentNodeToken: string }) {
+        if (parentNodeToken === 'root') return [denied, folder];
+        if (parentNodeToken === 'folder') return granted ? [...children, hidden] : children;
+        if (!granted || !failSibling) return [];
+        throw new Error('131006 permission denied');
+      },
+      async getNode(ref: string) {
+        const visible = [root, folder, ...(granted ? [...children.slice(8), hidden] : [])];
+        const match = visible.find(item => ref.endsWith('/' + item.node_token));
+        if (!match) throw new Error('131006 permission denied');
+        return match;
+      },
+      async getDocumentMetas(requests: { docToken: string; docType: string }[]) {
+        return { metas: requests.map(request => ({ ...request, latestModifyTime: 100 })), failed: [] };
+      },
+    };
+    try {
+      const detector = new ChangeDetector(lark as unknown as LarkCliClient, store);
+      const detect = () => detector.detectChanges(rootUrl, { mode, forceFresh: true, bypassCooldown: true });
+      await detect();
+      for (const item of [root, folder]) {
+        store.markDocumentSynced({ objToken: item.obj_token, syncedObjEditTime: 100, localMdPath: '/tmp/' + item.title + '.md' });
+      }
+      expect(store.getDocumentByObjToken('docchild8')?.syncState).toBe('restricted');
+      expect(store.getDocumentByObjToken('dochidden')).toBeNull();
+      store.recordFeishuPending({ objToken: 'docchild9', title: 'child9', watchedRootId: 'root',
+        reasonCode: 'permission_denied', error: '无权限', suggestedResolution: '授权后重试', repairAction: 'grant_access' });
+      // 即使前 8 个节点仍被拒绝，也要在一次普通检测中复查后续节点。
+      await detect();
+      expect(store.getDocumentByObjToken('docchild8')?.syncState).toBe('restricted');
+      expect(store.listFeishuPending()).toHaveLength(1);
+      granted = true;
+      const result = await detect();
+      expect(result.failedNodeTokens?.includes('denied')).toBe(failSibling);
+      expect(result.changedDocuments.map(doc => doc.objToken).sort()).toEqual(['docchild8', 'docchild9', 'dochidden']);
+      expect(result.changedDocuments.every(doc => doc.changeType === 'added')).toBe(true);
+      expect(store.listFeishuPending()).toEqual([]);
+      expect(store.getDocumentByObjToken('docchild0')?.syncState).toBe('restricted');
+      expect(store.getDocumentByObjToken('docchild8')).toMatchObject({
+        syncState: 'pending_added', syncedObjEditTime: null, observedObjEditTime: 100,
+      });
+      const diff = new MappingService(detector, store, null as never).getStoredDiff(rootUrl);
+      expect(diff.added.map(doc => doc.objToken).sort()).toEqual(['docchild8', 'docchild9', 'dochidden']);
+      expect(diff.deleted).toEqual([]);
+      expect(diff.modified).toEqual([]);
+    } finally {
+      store.close();
+    }
   });
 
   it.each(['fast', 'full'] as const)('clears a recovered permission error after a cloud move in %s detection', async (mode) => {

@@ -754,6 +754,33 @@ export class LocalMapStore {
     return rows.map((row) => this.mapRowToDocumentRecord(row));
   }
 
+  /** Reconnect imported files only. Never advance detection or sync state. */
+  restoreImportedHierarchy(rootId: string, nodes: readonly import('./wiki-topology.js').RawListNode[]): number {
+    const update = this.db.prepare(`
+      UPDATE documents SET wiki_node_token = ?, parent_node_token = ?, space_id = ?,
+        has_child = ?, title = COALESCE(NULLIF(?, ''), title)
+      WHERE obj_token = ? AND watched_root_id = ? AND custom_folder_id IS NULL
+        AND local_md_path <> '' AND cloud_deleted = 0 AND last_seen_at IS NULL
+        AND (wiki_node_token = ? OR COALESCE(wiki_node_token, '') = '')
+    `);
+    return this.db.transaction(() => {
+      const imported = new Map(this.getAllDocuments()
+        .filter(d => d.watchedRootId === rootId && d.localMdPath && !d.customFolderId && !d.lastSeenAt)
+        .map(d => [d.objToken, d]));
+      let count = 0;
+      for (const node of nodes) {
+        const doc = imported.get(node.obj_token);
+        if (!doc) continue;
+        // Shortcuts may share an object. Require the original wiki identity.
+        const wiki = doc.wikiNodeToken || doc.originalLink?.match(/\/wiki\/([a-z0-9]+)(?:[/?#]|$)/i)?.[1];
+        if (!wiki || wiki !== node.node_token) continue;
+        count += update.run(wiki, wiki === rootId ? null : node.parent_node_token,
+          node.space_id, Number(node.has_child), node.title, doc.objToken, rootId, wiki).changes;
+      }
+      return count;
+    })();
+  }
+
   /**
    * Update document status
    */

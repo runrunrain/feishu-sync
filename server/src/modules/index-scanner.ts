@@ -22,6 +22,8 @@ import path from 'node:path';
 import { getEnabledWatchedRoots } from '../types/index.js';
 import type { DocumentRecord } from '../types/index.js';
 import { toPortableRelative } from './path-resolver.js';
+import { bfsCollectRawNodes } from './wiki-topology.js';
+import type { LocalMapStore } from './local-map-store.js';
 import { ScanPolicy } from './scan-policy.js';
 
 /**
@@ -305,7 +307,39 @@ export class IndexScanner {
       console.warn('[IndexScanner] prune missing local docs failed:', err);
     }
 
+    if (this.config?.knowledgeBaseRoot && path.resolve(rootDir) === path.resolve(this.config.knowledgeBaseRoot)) {
+      await this.restoreImportedHierarchy();
+    }
     return result;
+  }
+
+  /** Git checkouts lack SQLite parent links. Directory names can predate a cloud rename. */
+  private async restoreImportedHierarchy(): Promise<void> {
+    const store: LocalMapStore = this.localMapStore;
+    if (!store.restoreImportedHierarchy || !this.larkCliClient?.listWikiNodes) return;
+    const roots = new Set(store.getAllDocuments()
+      .filter(d => d.localMdPath && !d.customFolderId && !d.cloudDeleted && !d.lastSeenAt)
+      .map(d => d.watchedRootId));
+    for (const root of getEnabledWatchedRoots(this.config)) {
+      if (!roots.has(root.id)) continue;
+      try {
+        const info = await this.larkCliClient.getNode(root.url);
+        if (info.node_token !== root.id || !info.space_id) continue;
+        const tree = await bfsCollectRawNodes(this.larkCliClient, info.space_id, root.id);
+        // BFS emits parents first. Reject disconnected or foreign chains.
+        const connected = new Set([root.id]);
+        const nodes = tree.nodes.filter(node => {
+          if (!node.node_token || node.space_id !== info.space_id ||
+              !node.parent_node_token || !connected.has(node.parent_node_token)) return false;
+          connected.add(node.node_token);
+          return true;
+        });
+        const restored = store.restoreImportedHierarchy(root.id, [info, ...nodes]);
+        console.info(`[IndexScanner] restored ${restored} wiki links, complete=${tree.complete}`);
+      } catch {
+        console.warn('[IndexScanner] Wiki hierarchy unavailable, retaining existing links');
+      }
+    }
   }
 
   /**

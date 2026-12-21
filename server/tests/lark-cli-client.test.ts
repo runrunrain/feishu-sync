@@ -30,6 +30,48 @@ function internals(client: LarkCliClient): ClientInternals {
   return client as unknown as ClientInternals;
 }
 
+describe('auth status compatibility', () => {
+  const flat = {
+    identity: 'user', userOpenId: 'old-user', userName: '测试用户', tokenStatus: 'valid',
+    verified: true, scope: 'wiki:node:retrieve offline_access',
+  };
+  function probe(data: object, verify = true) {
+    const client = new LarkCliClient({ requiredScopes: ['wiki:node:retrieve', 'offline_access'], timeout: 1000 });
+    vi.spyOn(client, 'execute').mockResolvedValueOnce({ ok: true, data: { version: 'fixture' } })
+      .mockResolvedValueOnce({ ok: true, data });
+    return client.checkAuthReady({ verify });
+  }
+
+  it.each(['valid', 'needs_refresh'])('accepts verified legacy %s with all required grants', async tokenStatus => {
+    expect(await probe({ ...flat, tokenStatus })).toMatchObject({
+      ready: true, verified: true, account: { id: 'old-user', name: '测试用户' }, missingScopes: [],
+    });
+  });
+
+  it.each([
+    { identity: 'bot' }, { verified: false }, { verified: undefined }, { verified: 'true' },
+    { userOpenId: ' ' }, { tokenStatus: 'expired' }, { tokenStatus: 'unknown' },
+    { identities: {} }, { identities: null },
+    { identities: { user: { available: false, status: 'verify_failed', verified: false } } },
+  ])('does not grant access on invalid or conflicting diagnostics %j', async overrides => {
+    expect((await probe({ ...flat, ...overrides })).ready).toBe(false);
+  });
+
+  it('uses nested user identity and grants exclusively on transitional versions', async () => {
+    const user = { openId: 'nested', available: true, verified: true, status: 'ready', scope: ['offline_access'] };
+    expect(await probe({ ...flat, identities: { user } })).toMatchObject({
+      account: { id: 'nested' }, ready: false, missingScopes: ['wiki:node:retrieve'],
+    });
+  });
+
+  it('retains the old user for local reauthorization even when the CLI falls back to bot', async () => {
+    expect(await probe({ ...flat, identity: 'bot', tokenStatus: 'expired' }, false)).toMatchObject({
+      ready: false, verified: false, account: { id: 'old-user' }, currentScopes: ['wiki:node:retrieve', 'offline_access'],
+    });
+    expect((await probe(flat, false)).ready).toBe(false);
+  });
+});
+
 describe('LarkCliClient output parsing and classification', () => {
   it('reads slides using typed flags that survive the Windows command shell', async () => {
     const client = createClient();

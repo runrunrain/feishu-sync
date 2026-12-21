@@ -163,6 +163,28 @@ export interface LarkCliAuthReadiness {
   account?: { id: string; name?: string };
 }
 
+/** 按输出结构兼容各版 auth status，与是否支持 --json 无关。
+ * 过渡版同时返回两套字段，顶层 verified 可能属于 bot，不能覆盖用户诊断。 */
+function authStatusUser(status: Record<string, unknown>): Record<string, unknown> | undefined {
+  if ('identities' in status) {
+    const identities = status.identities;
+    if (!identities || typeof identities !== 'object' || !('user' in identities)) return;
+    const user = identities.user;
+    return user && typeof user === 'object' ? user as Record<string, unknown> : undefined;
+  }
+  // 旧版过期时 identity 回退为 bot，仍需保留本地用户信息核对重新授权账号。
+  if (typeof status.userOpenId !== 'string' || !status.userOpenId.trim()) return;
+  const state = status.tokenStatus === 'valid' ? 'ready' : status.tokenStatus;
+  return {
+    openId: status.userOpenId,
+    userName: status.userName,
+    scope: status.scope,
+    available: status.tokenStatus === 'valid' || status.tokenStatus === 'needs_refresh',
+    status: state,
+    verified: status.identity === 'user' && status.verified === true,
+  };
+}
+
 /** 同一次授权的请求快照和日常就绪检查共用别名规则。 */
 export function missingLarkScopes(required: readonly string[], granted: readonly string[]): string[] {
   const current = new Set(granted);
@@ -1416,8 +1438,9 @@ export class LarkCliClient {
         };
       }
 
-      const identity = statusResult.data.identity;
-      const user = statusResult.data.identities?.user;
+      const status = statusResult.data;
+      const identity = status.identity;
+      const user = authStatusUser(status);
       const account = typeof user?.openId === 'string' && user.openId.trim()
         ? { id: user.openId, name: typeof user.userName === 'string' ? user.userName : undefined }
         : undefined;
@@ -1428,7 +1451,7 @@ export class LarkCliClient {
       // --verify 失败时顶层 identity 可能回退为 bot，必须检查 user 本身。
       // 即使缓存 scope 完整，也不能把已撤销/过期或无法联网核验的凭据判为就绪。
       if (identity !== 'user' || user?.available !== true
-        || !['ready', 'needs_refresh'].includes(user?.status)) {
+        || (user.status !== 'ready' && user.status !== 'needs_refresh')) {
         return {
           ...details,
           ready: false,
@@ -1713,7 +1736,8 @@ export class LarkCliClient {
       if (localAuthSnapshot && error?.stdout && !error.killed) {
         try {
           const snapshot = this.parseJsonOutput(error.stdout);
-          if (snapshot.data?.identities?.user && snapshot.data.identity) return snapshot;
+          const status = snapshot.data;
+          if (status?.identity && authStatusUser(status)) return snapshot;
         } catch { /* 无可用的本地身份快照，继续按原始错误分类。 */ }
       }
       // P0-Win 兜底：win32 shell:true 下 ENOENT 不会触发，cmd.exe 的

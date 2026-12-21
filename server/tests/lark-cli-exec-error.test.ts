@@ -257,6 +257,24 @@ describe('execLarkCli config/not_configured classification (P0 regression)', () 
     expect(error.message).toContain('config init');
   });
 
+  it('reads a verified flat user after 1.0.9 rejects --json', async () => {
+    mocks.execFile.mockImplementation((...args: unknown[]) => {
+      const callback = args.at(-1) as (...values: unknown[]) => void;
+      const flags = args[1] as string[];
+      if (flags[0] === '--version') return callback(null, { stdout: 'lark-cli version 1.0.9', stderr: '' });
+      if (flags.includes('--json')) return callback(Object.assign(new Error('failed'), {
+        code: 1, stderr: 'Error: unknown flag: --json',
+      }));
+      callback(null, { stdout: JSON.stringify({
+        identity: 'user', userOpenId: 'legacy', tokenStatus: 'valid', verified: flags.includes('--verify'),
+        scope: 'wiki:node:retrieve offline_access',
+      }), stderr: '' });
+    });
+    expect(await makeClient().checkAuthReady()).toMatchObject({
+      ready: true, verified: true, account: { id: 'legacy' }, currentScopes: ['wiki:node:retrieve', 'offline_access'],
+    });
+  });
+
   it.each([true, false])('keeps verify=%s when 1.0.9 rejects --json', async (verify) => {
     const calls: string[][] = [];
     mocks.execFile.mockImplementation((...args: unknown[]) => {

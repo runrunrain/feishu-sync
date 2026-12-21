@@ -70,6 +70,7 @@ import type {
   LarkCliClient,
   LarkCliDocumentMetaRequest,
 } from './lark-cli-client.js';
+import { bfsCollectRawNodes, type RawListNode, type RawTraversalResult } from './wiki-topology.js';
 import type { LocalMapStore } from './local-map-store.js';
 import { presentationRepair } from './presentation-repair.js';
 import { detectMediaGaps, type MediaGapApiScope } from './media-gap.js';
@@ -91,28 +92,8 @@ function classifyUpload(node: CloudNodeObservation): CloudNodeObservation {
   return node;
 }
 
-/**
- * Lightweight result of +node-list (no obj_edit_time; situation B).
- * Fields validated by P0-Q1 实测 against lark-cli 1.0.53.
- */
-interface RawListNode {
-  node_token: string;
-  obj_token: string;
-  obj_type: LarkCliNodeInfo['obj_type'];
-  title: string;
-  has_child: boolean;
-  parent_node_token?: string;
-  space_id?: string;
-}
-
 interface TraversalResult {
   nodes: CloudNodeObservation[];
-  complete: boolean;
-  failedNodeTokens: string[];
-}
-
-interface RawTraversalResult {
-  nodes: RawListNode[];
   complete: boolean;
   failedNodeTokens: string[];
 }
@@ -145,8 +126,8 @@ interface ParentChainProjection {
 
 /**
  * `fast` batches content metadata and refreshes Wiki topology through raw
- * node lists, fetching individual details only for new nodes and bounded
- * metadata exceptions. `full` additionally refreshes per-node details and
+ * node lists, fetching details for new nodes, permission recovery and
+ * bounded metadata exceptions. `full` additionally refreshes per-node details and
  * evaluates traversal absences for bootstrap and explicit recovery.
  */
 export type ChangeDetectionMode = 'fast' | 'full';
@@ -682,8 +663,8 @@ export class ChangeDetector {
    * Fast path for routine polling. It asks Drive for the metadata of every
    * document we already map locally, in batches of at most 200, and compares
    * `latest_modify_time` with the local synced baseline. No document body is
-   * downloaded. A Wiki detail lookup is used only for at most eight
-   * documents that the batch endpoint explicitly cannot resolve.
+   * downloaded. Ordinary Drive fallback is limited to eight documents.
+   * Newly visible nodes and permission recovery are checked separately.
    *
    * Wiki topology comes from a separate raw traversal: a metadata batch
    * cannot prove whether a moved Wiki node still belongs beneath this root.
@@ -695,7 +676,7 @@ export class ChangeDetector {
    * structurally cannot see them (they have no local row yet). After the
    * metadata pass, refreshTopologyObservations() runs one raw topology BFS
    * (one `wiki +node-list` per parent node, no per-node node-get for the
-   * unchanged majority) and resolves only genuinely new obj_tokens via
+   * unchanged majority) and verifies new and previously blocked nodes via
    * `wiki +node-get`. Deletion inference remains a full-mode-only concern:
    * the fast path keeps traversalComplete=false for compareWithLocalRecords.
    */
@@ -892,7 +873,7 @@ export class ChangeDetector {
     // where "only already-indexed nodes ever update"). Cost: one node-list
     // per parent node, plus one node-get per genuinely new node.
     const refreshedObservations = await this.refreshTopologyObservations(
-      rootUrl, rootToken, tracked, observations, recheckPermissions,
+      rootUrl, rootToken, tracked, observations, recheckPermissions, failedTokens,
     );
     for (const observation of refreshedObservations) {
       if (observation.wikiAccessVerified && observation.observedObjEditTime != null) {
@@ -946,9 +927,8 @@ export class ChangeDetector {
    * would have recorded on first contact.
    *
    * Fail-closed semantics:
-   * - A partial topology (any level's node-list failed) aborts discovery:
-   * we cannot distinguish "new node" from "level we failed to list".
-   * The metadata pass above is unaffected either way.
+   * - A failed branch cannot invalidate positive observations elsewhere.
+   * Keep its existing children and report the failed list separately.
    * - This pass never feeds deletion inference: its observations flow into
    * compareWithLocalRecords with traversalComplete=false. Known nodes gain
    * fresh hierarchy; unseen nodes become pending_added. Absent nodes retain
@@ -964,7 +944,13 @@ export class ChangeDetector {
     tracked: DocumentRecord[],
     metadataObservations: CloudNodeObservation[],
     recheckPermissions: boolean,
+    failedTokens: Set<string>,
   ): Promise<CloudNodeObservation[]> {
+    // Drive 元数据可读并不证明 Wiki 权限恢复。即使遍历失败或节点消失，
+    // 也不能仅凭 Drive 时间把受限占位行变成待同步新增。
+    const recordsByToken = new Map(tracked.map((record) => [record.objToken, record]));
+    const metadataOnly = metadataObservations.filter((node) =>
+      !hasWikiPermissionBlock(recordsByToken.get(node.objToken) ?? null));
     let spaceId = tracked.find((record) => record.spaceId)?.spaceId
       ?? this.spaceIdCache.get(rootUrl)
       ?? null;
@@ -976,31 +962,31 @@ export class ChangeDetector {
           `[ChangeDetector] Fast added-discovery could not resolve space for ${rootUrl}:`,
           error,
         );
-        return metadataObservations;
+        failedTokens.add(rootToken);
+        return metadataOnly;
       }
     }
-    if (!spaceId) return metadataObservations;
+    if (!spaceId) {
+      failedTokens.add(rootToken);
+      return metadataOnly;
+    }
     this.spaceIdCache.set(rootUrl, spaceId);
 
     let raw: RawTraversalResult;
     try {
-      raw = await this.bfsCollectRawNodes(spaceId, rootToken);
+      raw = await bfsCollectRawNodes(this.larkCliClient, spaceId, rootToken);
     } catch (error) {
       console.warn(
         `[ChangeDetector] Fast added-discovery BFS failed for ${rootUrl}:`,
         error,
       );
-      return metadataObservations;
+      failedTokens.add(rootToken);
+      return metadataOnly;
     }
-    if (!raw.complete) {
-      console.warn(
-        `[ChangeDetector] Fast added-discovery skipped: topology incomplete for ${rootUrl}`,
-      );
-      return metadataObservations;
-    }
+    for (const token of raw.failedNodeTokens) failedTokens.add(token);
 
-    const recordsByToken = new Map(tracked.map((record) => [record.objToken, record]));
-    const observationsByToken = new Map(metadataObservations.map((node) => [node.objToken, node]));
+    const driveByToken = new Map(metadataObservations.map((node) => [node.objToken, node]));
+    const observationsByToken = new Map(metadataOnly.map((node) => [node.objToken, node]));
     const alternativeObservations: CloudNodeObservation[] = [];
     const recordTopologyObservation = (observation: CloudNodeObservation) => {
       const previous = observationsByToken.get(observation.objToken);
@@ -1013,7 +999,7 @@ export class ChangeDetector {
     // freshness. If Drive failed, keep the content observation unavailable
     // rather than treating a cached timestamp as a successful cloud read.
     const knownObservation = (record: DocumentRecord): CloudNodeObservation =>
-      observationsByToken.get(record.objToken) ?? {
+      driveByToken.get(record.objToken) ?? {
         wikiNodeToken: record.wikiNodeToken ?? '',
         objToken: record.objToken,
         objType: record.objType,
@@ -1027,11 +1013,36 @@ export class ChangeDetector {
         observationStatus: 'unavailable',
       };
 
-    // The BFS lists descendants, so infer the watched root's flag from its
-    // current direct children without an additional node-get request.
+    // Wiki 列表只覆盖子孙，根本身的授权恢复也要用同一套核验。
+    // 串行走 CLI 限流，不和普通 Drive 失败共用固定的前 8 个名额。
+    const recordKnown = async (record: DocumentRecord, observation: CloudNodeObservation) => {
+      if (hasWikiPermissionBlock(record)) {
+        const token = observation.wikiNodeToken;
+        const key = `wiki-permission:${rootToken}/${token}/${observation.parentNodeToken ?? ''}`;
+        if (recheckPermissions || (this.fastFallbackRetryAt.get(key) ?? 0) <= Date.now()) {
+          const detail = await this.fetchNodeDetail(spaceId, token, rootUrl);
+          if (detail.node?.obj_token === record.objToken && detail.node.node_token === token) {
+            this.fastFallbackRetryAt.delete(key);
+            observation.observationStatus = 'available';
+            observation.observedObjEditTime = detail.node.obj_edit_time ?? observation.observedObjEditTime;
+            observation.wikiAccessVerified = true;
+            observation.title = detail.node.title || observation.title;
+          } else {
+            this.fastFallbackRetryAt.set(key, Date.now() + OBJ_EDIT_TIME_REFRESH_TTL_MS);
+            observation.observationStatus = detail.observationStatus === 'restricted' ? 'restricted' : 'unavailable';
+            failedTokens.add(record.objToken);
+          }
+        } else {
+          observation.observationStatus = 'unavailable';
+        }
+        if (!observation.wikiAccessVerified) observation.observedObjEditTime = null;
+      }
+      recordTopologyObservation(observation);
+    };
+
     const rootRecord = tracked.find((record) => record.wikiNodeToken === rootToken);
-    if (rootRecord) {
-      recordTopologyObservation({
+    if (rootRecord && !raw.failedNodeTokens.includes(rootToken)) {
+      await recordKnown(rootRecord, {
         ...knownObservation(rootRecord),
         hasChild: raw.nodes.some((node) => node.parent_node_token === rootToken),
         observedInWatchedTree: true,
@@ -1039,33 +1050,13 @@ export class ChangeDetector {
     }
 
     let addedCount = 0;
-    let permissionProbes = 0;
     for (const node of raw.nodes) {
       const record = recordsByToken.get(node.obj_token);
       if (record) {
-        const known = knownObservation(record);
-        let evidence: Partial<Pick<CloudNodeObservation, 'observationStatus' | 'observedObjEditTime' | 'wikiAccessVerified'>> = {};
-        if (hasWikiPermissionBlock(record)) {
-          // Retry against the node found at its current path. A failed lookup
-          // on the old node or parent must not suppress a relocated node.
-          const key = `wiki-permission:${rootToken}/${node.node_token}/${node.parent_node_token ?? ''}`;
-          if (permissionProbes < FAST_DETAIL_FALLBACK_MAX && (recheckPermissions || (this.fastFallbackRetryAt.get(key) ?? 0) <= Date.now())) {
-            permissionProbes += 1;
-            const detail = await this.fetchNodeDetail(spaceId, node.node_token, rootUrl);
-            if (detail.node?.obj_token === node.obj_token && detail.node.node_token === node.node_token) {
-              this.fastFallbackRetryAt.delete(key);
-              evidence = { observationStatus: 'available', observedObjEditTime: detail.node.obj_edit_time ?? known.observedObjEditTime, wikiAccessVerified: true };
-            } else {
-              this.fastFallbackRetryAt.set(key, Date.now() + OBJ_EDIT_TIME_REFRESH_TTL_MS);
-              evidence = { observationStatus: detail.observationStatus === 'restricted' ? 'restricted' : 'unavailable', observedObjEditTime: null };
-            }
-          } else {
-            evidence = { observationStatus: 'unavailable', observedObjEditTime: null };
-          }
-        }
-        recordTopologyObservation({
-          ...known,
-          ...evidence,
+        // 未列出的分支可能仍包含原节点，不能让快捷方式抢走该文档的归属。
+        if (!raw.complete && record.wikiNodeToken && record.wikiNodeToken !== node.node_token) continue;
+        await recordKnown(record, {
+          ...knownObservation(record),
           wikiNodeToken: node.node_token,
           objType: this.normalizeObjType(node.obj_type),
           cloudObjType: this.cloudObjTypeOf(node.obj_type),
@@ -1079,8 +1070,18 @@ export class ChangeDetector {
         });
         continue;
       }
+      // 不完整树中不能仅凭另一个引用迁移既有归属。
+      if (!raw.complete && this.localMapStore.getDocumentByObjToken(node.obj_token)) continue;
       const detail = await this.fetchNodeDetail(spaceId, node.node_token, rootUrl);
       const info = detail.node;
+      if (info && (info.obj_token !== node.obj_token || info.node_token !== node.node_token)) {
+        failedTokens.add(node.node_token);
+        continue;
+      }
+      if (!raw.complete && !info && detail.observationStatus !== 'restricted') {
+        failedTokens.add(node.node_token);
+        continue;
+      }
       const observedObjEditTime = info?.obj_edit_time ?? null;
       recordTopologyObservation({
         wikiNodeToken: node.node_token,
@@ -1153,7 +1154,7 @@ export class ChangeDetector {
     watchedRootUrl: string,
     recheckPermissions = false,
   ): Promise<TraversalResult> {
-    const rawTraversal = await this.bfsCollectRawNodes(spaceId, rootToken);
+    const rawTraversal = await bfsCollectRawNodes(this.larkCliClient, spaceId, rootToken);
     const enriched: CloudNodeObservation[] = [];
     // 多个 Wiki 节点可能指向同一底层文档；同一次遍历内复用最新的内容
     // 时间，不能因第二个节点命中 TTL 而退回数据库中旧的时间戳。
@@ -1200,7 +1201,12 @@ export class ChangeDetector {
         // and meanwhile compareWithLocalRecords safely treats null as
         // "unknown" (no modified report).
         this.lastObjEditTimeRefreshAt.set(raw.obj_token, now);
-        if (detail.node) {
+        if (detail.node && hasWikiPermissionBlock(cached)
+          && (detail.node.obj_token !== raw.obj_token || detail.node.node_token !== raw.node_token)) {
+          // 重定向或同文档的其他引用不能解除当前节点的权限阻断。
+          objEditTime = null;
+          observationStatus = 'unavailable';
+        } else if (detail.node) {
           objEditTime = detail.node.obj_edit_time;
           wikiAccessVerified = detail.node.obj_token === raw.obj_token && detail.node.node_token === raw.node_token;
           // Prefer freshly-fetched parent_node_token (more authoritative
@@ -1241,69 +1247,6 @@ export class ChangeDetector {
       complete: rawTraversal.complete,
       failedNodeTokens: rawTraversal.failedNodeTokens,
     };
-  }
-
-  /**
-   * BFS traversal using `wiki +node-list`. Returns the raw node set
-   * WITHOUT obj_edit_time (situation B), plus a completeness signal. A
-   * failed level is still logged/skipped so users can see fresh data from
-   * healthy branches, but the caller must treat the result as unsafe for
-   * deletion inference.
-   */
-  private async bfsCollectRawNodes(
-    spaceId: string,
-    rootToken: string
-  ): Promise<RawTraversalResult> {
-    const all: RawListNode[] = [];
-    const failedNodeTokens: string[] = [];
-    let complete = true;
-    const queue: string[] = [rootToken];
-    const visited = new Set<string>([rootToken]);
-
-    while (queue.length > 0) {
-      const currentToken = queue.shift()!;
-
-      try {
-        const nodes = await this.larkCliClient.listWikiNodes({
-          spaceId,
-          parentNodeToken: currentToken,
-        });
-
-        for (const node of nodes as RawListNode[]) {
-          // Defensive dedupe: lark-cli occasionally re-surfaces a node
-          // via pagination echoes; cycle-break on node_token.
-          if (visited.has(node.node_token)) continue;
-          visited.add(node.node_token);
-
-          all.push({
-            node_token: node.node_token,
-            obj_token: node.obj_token,
-            obj_type: node.obj_type,
-            title: node.title,
-            has_child: !!node.has_child,
-            parent_node_token: node.parent_node_token ?? currentToken,
-            space_id: node.space_id ?? spaceId,
-          });
-
-          if (node.has_child) {
-            queue.push(node.node_token);
-          }
-        }
-      } catch (error) {
-        // Single level failure should not interrupt the observational pass,
-        // but must be carried all the way to compareWithLocalRecords so it
-        // cannot produce an absence/deletion conclusion.
-        complete = false;
-        failedNodeTokens.push(currentToken);
-        console.error(
-          `[ChangeDetector] Failed to list nodes for token ${currentToken}:`,
-          error
-        );
-        continue;
-      }
-    }
-
-    return { nodes: all, complete, failedNodeTokens };
   }
 
   /**
