@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
-import * as SSF from 'ssf';
+import SSF from 'ssf';
 import { resolveInside } from '../agent/path-guard.js';
 import { readCompatibleWorkbook, type WorkbookReadResult } from '../modules/workbook-reader.js';
 import { QueryError } from './search/query-error.js';
@@ -72,7 +72,10 @@ export function rawCellText(cell: ExcelJS.Cell, date1904 = false): string {
   const value = cell.value;
   const result = value && typeof value === 'object' && 'result' in value ? value.result : value;
   if (typeof result === 'number' || result instanceof Date) {
-    try { return String(SSF.format(cell.numFmt || (result instanceof Date ? 'yyyy-mm-dd' : 'General'), result, { date1904 })); }
+    // Excel serials have no time zone. Reverse ExcelJS's UTC conversion before
+    // handing the value to SSF, which otherwise interprets Date in local time.
+    const serial = result instanceof Date ? result.getTime() / 86_400_000 + 25569 - (date1904 ? 1462 : 0) : result;
+    try { return String(SSF.format(cell.numFmt || (result instanceof Date ? 'yyyy-mm-dd' : 'General'), serial, { date1904 })); }
     catch { /* Preserve the raw value when the Excel format is unknown. */ }
   }
   if (result == null && cell.type === ExcelJS.ValueType.Formula) return `=${cell.formula}`;

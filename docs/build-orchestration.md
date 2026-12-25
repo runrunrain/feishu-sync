@@ -122,7 +122,7 @@ kb 侧 `server/src/kb/`：
 4. taskFile 位置约束（`dispatch_task_file_outside_workdir`）；strict 模式下写作/审查任务书范围检查（`dispatch_writer_scope_too_broad`/`dispatch_reviewer_scope_too_broad`：写作章节坐标跨度、CSV 单元格量、审查任务必须 `coverage.docPaths` 唯一路径）；
 5. task_resume 死句柄探针（`dispatch_resume_session_unavailable`）：只读 `<homeDir>/amagi/v2-store`，句柄为 taskId 形态却无精确/唯一前缀命中，或命中任务 `execution=error` 且既无 `sessionId` 也无 `sessionFile`（启动阶段即失败）→ 拦截并给出改派路径（`task_submit` 重派；已持有输出分配时 `build_assign_output` + `revisionFallback: session_unavailable`）；v2-store 不可读、句柄非法、前缀歧义等一律不拦截（交 amagi 自身判定）；
 6. `delivery` 强制 `handle`（先登记身份再等结果）；
-7. workspace 固定 `cwd=workDir, mode=existing`；scope.shell 强制 deny；写面收敛到 `agent-outputs/**`；deny 覆写为冻结禁区（原始库、标准库、agentDir 配置面等）；scope.mcp 冻结为角色精确工具名；
+7. workspace 固定 `cwd=workDir, mode=existing`；scope.shell 强制 deny，scope.lsp 显式置空以禁用角色默认权限；写面收敛到 `agent-outputs/**`；deny 覆写为冻结禁区（原始库、标准库、agentDir 配置面等）；scope.mcp 冻结为角色精确工具名；
 8. F12 完整性重核验：每次真实派发前 `verifyRuntimeIntegrity` 触盘比对四配置、child-policy 内容哈希、amagi 包全量哈希（经增量缓存，冻结包安装数秒后不再读 82MiB 字节）、workflow skill 字节哈希（含三个角色文件清单）——任一漂移拒绝派发。
 
 **A2 在途准入**（确定性吞吐控制，安全边界仍是 amagi 池容量与权限冻结）：

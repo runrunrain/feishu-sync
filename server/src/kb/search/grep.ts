@@ -7,8 +7,28 @@ export interface GrepOptions { pattern: string; mode?: 'literal'|'regex'; caseSe
 export interface GrepMatch { line: number; heading: string; anchor: string; text: string; tableHeader?: string; before?: Array<{ line: number; text: string }>; after?: Array<{ line: number; text: string }> }
 export interface GrepEntry { path: string; title: string; match: GrepMatch }
 export interface GrepScan { entries: GrepEntry[]; complete: boolean; partialReason?: string; regexTruncatedLines: number }
+/** The index already stores NFKC/lowercase text and UTF-16 line starts.
+ * Skip to the next line after a hit, preserving one result per source line. */
+function literalLines(doc: KbIndexDoc, literal: string): number[] {
+  const hits: number[] = [];
+  const starts = doc.lineOffsets;
+  let line = 0;
+  while (line < starts.length) {
+    const at = doc.normAll.indexOf(literal, starts[line]);
+    if (at < 0) break;
+    let end = starts.length;
+    while (line + 1 < end) {
+      const mid = Math.floor((line + end) / 2);
+      if (starts[mid] <= at) line = mid;
+      else end = mid;
+    }
+    hits.push(line++);
+  }
+  return hits;
+}
+
 /** Soft protection only: a single JS RegExp.exec cannot be interrupted. */
-export function grepDocs(docs: KbIndexDoc[], opts: GrepOptions, timing: { now?: () => number; budgetMs?: number } = {}): GrepScan {
+export function grepDocs(docs: KbIndexDoc[], opts: GrepOptions, timing: { now?: () => number; budgetMs?: number } = {}, candidateLines?: ReadonlyMap<KbIndexDoc, number[]>): GrepScan {
   if (typeof opts.pattern !== 'string' || !opts.pattern.length || opts.pattern.length > 200) invalid('pattern');
   const mode = opts.mode ?? 'literal';
   if (!['literal', 'regex'].includes(mode)) invalid('mode');
@@ -26,7 +46,10 @@ export function grepDocs(docs: KbIndexDoc[], opts: GrepOptions, timing: { now?: 
   let processed = 0, regexTruncatedLines = 0;
   for (const doc of [...docs].sort((a, b) => comparePath(a.path, b.path))) {
     if (!matchesPrefix(doc.path, opts.pathPrefix)) continue;
-    for (let i = 0; i < doc.lines.length; i++) {
+    const candidates = !re && !opts.caseSensitive && !literal.includes('\n')
+      ? (candidateLines ? candidateLines.get(doc) ?? [] : literalLines(doc, literal)) : undefined;
+    for (let k = 0; k < (candidates?.length ?? doc.lines.length); k++) {
+      const i = candidates ? candidates[k] : k;
       if (re && processed++ % 1000 === 0 && now() - start > (timing.budgetMs ?? 300)) return { entries, complete: false, partialReason: 'regex_time_budget', regexTruncatedLines };
       const raw = doc.lines[i];
       let at: number;

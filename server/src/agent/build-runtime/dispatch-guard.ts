@@ -635,7 +635,10 @@ export function guardTaskSubmit(
   const scope = (args.scope && typeof args.scope === 'object' ? { ...(args.scope as Record<string, unknown>) } : {});
   if (scope.shell !== 'deny') { changes.push(`scope.shell ${scope.shell === undefined ? '(缺省)' : String(scope.shell)} → deny`); }
   scope.shell = 'deny';
-  for (const field of ['lsp', 'advisor', 'codemode'] as const) {
+  // amagi 缺省继承角色 LSP 权限，必须显式置空，包含模型未提供 scope 的情形。
+  if (!Array.isArray(scope.lsp) || scope.lsp.length) changes.push('scope.lsp → []');
+  scope.lsp = [];
+  for (const field of ['advisor', 'codemode'] as const) {
     if (scope[field] !== undefined) { delete scope[field]; changes.push(`删除 scope.${field}`); }
   }
   // 写面：只保留报告目录

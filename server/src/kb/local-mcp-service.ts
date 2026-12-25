@@ -16,6 +16,8 @@ export class LocalMcpService {
   private readonly url: string;
   private readonly tokens: LanTokenStore;
   private readonly artifact: string;
+  private readonly native?: string;
+  private nativeFailed = false;
   private child?: ChildProcess;
   private timer?: ReturnType<typeof setInterval>;
   private pending?: Promise<void>;
@@ -30,6 +32,13 @@ export class LocalMcpService {
     const root = serverDistRoot();
     const dist = path.basename(root) === 'src' ? path.join(root, '..', 'dist') : root;
     this.artifact = path.join(dist, 'mcp', 'kb-mcp-gateway.cjs');
+    const resources = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+    const override = process.env.FEISHU_KB_MCP_BIN;
+    const packaged = resources && path.join(resources, 'native', process.platform === 'win32' ? 'feishu-kb-mcp.exe' : 'feishu-kb-mcp');
+    const file = override ?? packaged;
+    if (file && path.isAbsolute(file) && fs.existsSync(file) && fs.existsSync(path.join(dist, 'mcp', 'kb-tool-worker.cjs'))) {
+      this.native = file;
+    }
   }
 
   info(): KbMcpHttpInfo {
@@ -81,21 +90,39 @@ export class LocalMcpService {
     if (status !== 'closed' || this.child || !this.token) return;
     const env: NodeJS.ProcessEnv = { KB_LAN_TOKEN_SHA256: tokenDigest(this.token) };
     if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = '1';
-    for (const key of ['SystemRoot', 'KB_MCP_MAX_CHARS', 'FEISHU_KB_RANKER']) {
+    for (const key of ['SystemRoot', 'KB_MCP_MAX_CHARS', 'FEISHU_KB_RANKER', 'FEISHU_KB_SCAN_BIN']) {
       if (process.env[key]) env[key] = process.env[key];
     }
-    const child = spawn(runtimeExecutable(), [
+    const native = !this.nativeFailed && this.native;
+    if (native) env.KB_MCP_LOCALE = Intl.Collator().resolvedOptions().locale;
+    const args = native ? [
+      '--http', '--index', '--port', String(this.port), '--data-root', path.resolve(this.dataRoot),
+      '--kb-root', path.resolve(this.kbRoot()), '--raw-catalog', path.resolve(rawCatalogPath(this.dataRoot)),
+      '--runtime', runtimeExecutable(), '--worker', path.join(path.dirname(this.artifact), 'kb-tool-worker.cjs'),
+    ] : [
       this.artifact, '--kb-root', this.kbRoot(), '--raw-catalog', rawCatalogPath(this.dataRoot),
       '--host', LOOPBACK, '--port', String(this.port), '--allow-cidrs', '127.0.0.1/32',
       '--local-data-root', this.dataRoot,
-    ], {
-      detached: true, stdio: 'ignore', windowsHide: true,
-      env,
-    });
+    ];
+    let child: ChildProcess;
+    try {
+      child = spawn(native || runtimeExecutable(), args, { detached: true, stdio: 'ignore', windowsHide: true, env });
+    } catch (error) {
+      // macOS EBADARCH can throw synchronously before a ChildProcess exists.
+      if (native) this.nativeFailed = true;
+      throw error;
+    }
     this.child = child;
     const release = () => { if (this.child === child) this.child = undefined; };
-    child.once('error', release);
-    child.once('exit', release);
+    const failed = () => {
+      if (native && !this.closed) {
+        this.nativeFailed = true;
+        console.warn('[local MCP] Rust service unavailable, retrying with bundled gateway');
+      }
+      release();
+    };
+    child.once('error', failed);
+    child.once('exit', (code) => code === 0 ? release() : failed());
     child.unref();
   }
 

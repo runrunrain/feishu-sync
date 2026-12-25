@@ -18,3 +18,7 @@ CLAUDE.md
 CONTRIBUTING.md
 server/tests/fixtures
 server/scripts
+
+# Rust 编译目录与由 TypeScript 契约生成的工具清单
+/native/**/target/
+/native/kb-mcp/tools.json

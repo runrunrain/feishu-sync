@@ -105,6 +105,9 @@ jobs:
 
       # 复用本地同一打包脚本：build:all → electron:build → 原生模块按
       # Electron ABI 重建 → electron-builder（dmg + zip）
+      - name: Install Rust standard library for macOS target
+        run: rustup target add ${{ matrix.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
+
       - name: Build desktop app (macOS ${{ matrix.arch }})
         run: node scripts/build-desktop-target.cjs --platform darwin --arch ${{ matrix.arch }}
         env:
@@ -149,6 +152,8 @@ jobs:
           set -euo pipefail
           TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}"
           DIR="dist-desktop/darwin-${{ matrix.arch }}"
+          MCP="dist-desktop/standalone/feishu-kb-mcp-darwin-${{ matrix.arch }}.zip"
+          test -s "$MCP" && test -s "$MCP.sha256" || exit 1
           # 并发幂等创建（v0.3.38 实测）：mac 矩阵两个 job 几乎同时到达，
           # 都 view 失败后都 create，后到者撞 422 already_exists 在 set -e 下
           # 直接挂掉整个 job。create 失败后复查已存在即视为成功。
@@ -209,6 +214,8 @@ jobs:
             [ -e "$f" ] || continue
             upload_asset "$f"
           done
+          upload_asset "$MCP"
+          upload_asset "$MCP.sha256"
 
   build-win:
     needs: amagi-ref
@@ -282,6 +289,8 @@ jobs:
           set -euo pipefail
           TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}"
           DIR="dist-desktop/win32-x64"
+          MCP="dist-desktop/standalone/feishu-kb-mcp-win32-x64.zip"
+          test -s "$MCP" && test -s "$MCP.sha256" || exit 1
           # 与 mac job 同款并发幂等创建兜底（详见 mac job 注释，v0.3.38 实测）。
           ensure_release() {
             gh release view "$TAG" >/dev/null 2>&1 && return 0
@@ -332,3 +341,5 @@ jobs:
           for f in "$DIR"/*.exe "$DIR"/latest.yml "$DIR"/*.blockmap; do
             upload_asset "$f"
           done
+          upload_asset "$MCP"
+          upload_asset "$MCP.sha256"

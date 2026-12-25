@@ -37,6 +37,7 @@
 ### 共享、导出与外部接入
 
 - **只读 MCP（20 工具）**：覆盖已发布标准库与已同步原始库（含工作簿单元格、图片与引用索引）。本机固定监听 `http://127.0.0.1:47392/mcp`，支持退出托盘后独立常驻与 Windows/WSL Codex 一键桥接；可按需开启可信局域网共享（默认关闭，端口 `47391`），见 [docs/kb-lan-mcp.md](./docs/kb-lan-mcp.md)。
+- **独立 Rust MCP** 支持 stdio 和本机 HTTP，无需 Node、Electron 或 SQLite。默认提供 4 个已发布标准库工具，指定原始库清单后另提供 10 个原始库工具。详见 [Rust MCP 部署](./docs/rust-mcp.md)。
 - **文档导出与内网网页分享**：勾选已发布标准库文档导出单篇 `.md` 或带图 Markdown ZIP；可一键生成固定版本的内网静态网页分享（独立端口 `47393`，自动排除虚拟网卡），支持页内链接、章节跳转与返回基准文档，见 [docs/kb-document-sharing.md](./docs/kb-document-sharing.md)。
 - **命令行工具（CLI）**：默认开启 `feishu-sync` CLI 并生成命令入口，提供 40 条运维与查询命令、单命令帮助、位置参数、拼写建议、shell 补全及表格输出，内置 Skill 可一键安装至 `.agents`、Claude Code 或 Codex，见 [docs/cli-reference.md](./docs/cli-reference.md)。
 
@@ -267,6 +268,7 @@ npx tsx scripts/sync-latest.ts --skip-index --apply  # 提交 KB 正文，仅执
 | 模型接入 | OpenAI SDK + Anthropic SDK（支持三协议与流式/思考强度） |
 | 飞书接入 | `lark-cli` 子进程封装（QPS 节流、错误分类、99991400 指数退避，零内置 token） |
 | Agent 与共享 | 外部 Node ≥ 22.19 + Pi RPC 侧车；esbuild 单文件 CJS（只读 MCP / 局域网网关 / WSL 桥接 / CLI） |
+| 原生检索 | Rust 本机 MCP 服务、XLSX 与原始库读取、可选标准库扫描器 |
 | 工程工具链 | TypeScript 5 + esbuild 0.28 + Vitest + ESLint 9 + Prettier |
 
 ### 项目结构
@@ -289,6 +291,7 @@ feishu-sync/
 │   ├── scripts/         # 资产打包、回填与运维脚本
 │   ├── bundled/         # 冻结的内置 amagi-pi 包与清单
 │   └── tests/           # 服务端 Vitest 测试套件
+├── native/              # kb-mcp 独立只读服务与 kb-scan 扫描器
 ├── scripts/             # 桌面打包、ABI 校验与 pretest 自动修复脚本
 ├── build/               # 安装包图标、NSIS 与 macOS entitlements
 └── docs/                # 架构、开发、测试、数据契约、安全与专题文档
@@ -340,13 +343,19 @@ npm run check        # lint + typecheck + 前端与服务端全部测试（CI �
 npm run lint         # ESLint 检查
 npm run typecheck    # 根 src + 根配置 + server 三段类型检查
 npm run test:all     # 前端 + 服务端 Vitest 测试
+npm run kb:rust:typecheck # 检查 Rust 集成测试和基准脚本的 TypeScript 类型
+npm run kb:mcp:test       # 编译 Rust MCP，使用 SDK 调用并对照桌面版 20 个工具
+npm run kb:rust:test      # 编译并验证可选标准库扫描器
 ```
 
 > 跑完 Electron 桌面构建后，`better-sqlite3` 会切换为 Electron ABI；执行 `npm test` 时 `pretest` 会通过 `scripts/ensure-node-sqlite.cjs` 自动检测并恢复为当前 Node ABI，无需手工干预。
 
 ### 桌面打包
 
+安装稳定版 Rust、Cargo 和目标平台链接器。跨架构打包时需安装对应的 Rust 目标，例如在 Apple Silicon 上运行 `rustup target add x86_64-apple-darwin` 后再构建 Intel 包。桌面版默认使用 Rust 本机 HTTP，保留原有 20 个工具和旧网关回退。详见 [构建与验证](./docs/rust-mcp.md#构建与验证)。
+
 ```bash
+npm run kb:mcp:dist           # 仅生成独立服务 ZIP 和校验和，输出到 dist-desktop/standalone/
 npm run build:all             # 构建前端、服务端与 Agent/MCP/CLI/分享静态资产
 npm run electron:build        # 编译 Electron 主进程与 preload
 npm run desktop:dist:win:x64  # 输出 dist-desktop/win32-x64/FeishuSync-Setup-<version>-x64.exe
@@ -397,6 +406,7 @@ export APPLE_API_ISSUER="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 | [docs/kb-lan-mcp.md](./docs/kb-lan-mcp.md) | 本机 HTTP MCP、WSL 桥接与局域网只读共享 |
 | [docs/kb-document-sharing.md](./docs/kb-document-sharing.md) | 标准库 Markdown 导出与内网静态网页分享 |
 | [docs/kb-retrieval.md](./docs/kb-retrieval.md) | 标准库与原始库检索机制、MCP 工具与限流 |
+| [docs/rust-mcp.md](./docs/rust-mcp.md) | Rust 本机 MCP 与独立服务部署、索引和回退 |
 | [docs/cli-reference.md](./docs/cli-reference.md) | `feishu-sync` CLI 40 条命令、风险级与退出码 |
 | [docs/feishu-publish.md](./docs/feishu-publish.md) | 标准库反向发布到飞书知识库 |
 | [docs/source-cloud-operations.md](./docs/source-cloud-operations.md) | 源文档云端历史、回滚、重命名与移出 |

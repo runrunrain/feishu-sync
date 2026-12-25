@@ -108,3 +108,13 @@ Claude Code 运行时把 Claude 自身工具全部禁用（`--tools '' --permiss
 - [troubleshooting.md](troubleshooting.md)：用户/运维侧故障排查。
 - [kb-retrieval.md](kb-retrieval.md)：检索子系统的只读围栏与限流。
 - [architecture.md](architecture.md)：整体分层与进程契约。
+
+## 本机 Rust MCP
+
+桌面本机 HTTP 由 `native/kb-mcp/src/http.rs` 固定绑定 IPv4 回环地址，使用独立的本机 MCP 令牌摘要，拒绝 Origin、Desktop 和 CLI 请求头。会话上限 16，空闲期限 30 分钟，请求体上限 64 KiB。60 秒窗口内 10 次鉴权失败后封禁 5 分钟。HEAD 探针沿用摘要比对，附加引擎标记。LAN 网关独立运行。
+
+`worker.rs` 按需启动兼容进程，通过私有管道发送工具参数、客户端名和会话通知状态。子进程使用最小环境，按本机用户权限运行。仅使用可信的安装目录和可执行文件。独立 stdio 不监听网络，独立 HTTP 要求本机 Bearer 令牌。两种方式都遵循桌面在线策略。
+
+标准库按发布清单、文件路径和内容摘要校验。原始库须由启动方显式指定 `--raw-catalog`，仅允许读取当前清单及其登记的关联资源。工具参数无法切换库根、清单或可执行文件。路径越界、权限和容量校验失败不通过兼容进程重试。
+
+`--index` 在数据根存放可删除的 `kb-search-index.bin`。摘要和三字节片段位图可透露文档特征，按私有数据保护。索引无法扩大读取范围，每次仍按最新清单和文件内容重新校验。部署及限制见 [Rust MCP 部署](rust-mcp.md)。

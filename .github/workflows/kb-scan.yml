@@ -1,0 +1,79 @@
+name: Rust KB scanner and MCP
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'native/kb-scan/**'
+      - 'native/kb-mcp/**'
+      - 'server/src/mcp/**'
+      - 'server/src/kb/local-mcp-service.ts'
+      - 'server/src/kb/raw-*.ts'
+      - 'server/src/kb/source-*.ts'
+      - 'server/src/agent/path-guard.ts'
+      - 'server/scripts/kb-mcp-*'
+      - 'server/tsconfig.kb-rust.json'
+      - 'server/scripts/build-agent-assets.mjs'
+      - 'server/package*.json'
+      - 'package-lock.json'
+      - 'server/scripts/lib/mcp-bundle.mjs'
+      - 'server/tests/kb-rust-raw.test.ts'
+      - 'electron-builder.config.cjs'
+      - 'scripts/build-desktop-target.cjs'
+      - 'package.json'
+      - 'server/tests/kb-rust-mcp.test.ts'
+      - 'scripts/kb-native.cjs'
+      - 'server/src/kb/search/**'
+      - 'server/tests/kb-native-scan.test.ts'
+      - 'server/scripts/kb-native-bench.ts'
+      - '.github/workflows/kb-scan.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      FEISHU_SYNC_HOME: ${{ github.workspace }}/.test/kb-rust
+      AMAGI_PI_USE_BUNDLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm ci --prefix server --no-audit --no-fund
+      - name: Type-check Rust integration tests and benchmarks
+        run: npm run kb:rust:typecheck
+      - name: Check native code and index tests
+        run: |
+          cargo fmt --manifest-path native/kb-mcp/Cargo.toml --check
+          cargo fmt --manifest-path native/kb-scan/Cargo.toml --check
+          cargo clippy --manifest-path native/kb-mcp/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path native/kb-scan/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --locked --manifest-path native/kb-mcp/Cargo.toml
+          cargo test --locked --manifest-path native/kb-scan/Cargo.toml
+      - name: Compare compiled scanner and TypeScript
+        env:
+          FEISHU_SYNC_HOME: ${{ runner.temp }}/kb-scan-home
+        run: npm run kb:rust:test
+      - name: Verify Rust stdio and local HTTP with SDK clients
+        env:
+          FEISHU_SYNC_HOME: ${{ runner.temp }}/kb-mcp-home
+        run: npm run kb:mcp:test
+      - name: Archive portable executable and deployment guide
+        run: npm run kb:mcp:dist
+      - name: Benchmark synthetic releases
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          npm run kb:rust:bench
+          npm run kb:mcp:bench

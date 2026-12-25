@@ -5,11 +5,11 @@
  *
  * Build flow:
  * 1. build:all (vite build + server build)
- * 2. electron:build (esbuild main+preload)
+ * 2. electron:build (esbuild main+preload) and target-specific Rust binaries
  * 3. Prepare runtime (copy dist/server to staging)
  * 4. Install server production dependencies
  * 5. Rebuild native modules (better-sqlite3 for Electron 31)
- * 6. Package (electron-builder)
+ * 6. Package (electron-builder), verify native resources and archive portable MCP
  *
  * Usage:
  *   node scripts/build-desktop-target.js --platform win32 --arch x64
@@ -162,6 +162,7 @@ function verifyMacPackage() {
     ['--verify', '--deep', '--strict', '--verbose=2', appPath],
     { stdio: 'inherit' }
   );
+  require('./kb-native.cjs').verify(path.join(appPath, 'Contents', 'Resources'), platform, arch);
   console.log(`✅ macOS bundle signature is internally valid (${macSigningMode})`);
 
   if (macSigningMode !== 'release') {
@@ -240,6 +241,9 @@ async function main() {
     const electronBuildResult = run('npm run electron:build');
     checkSuccess(electronBuildResult, 'Electron build');
 
+    logStep('Build Rust MCP service and scanner');
+    require('./kb-native.cjs').build(platform, arch);
+
     // Step 3: Prepare runtime (copy dist/server to packaging root)
     logStep('Step 3: Prepare runtime (verify dist/server structure)');
     const serverDistExists = fs.existsSync(path.resolve(rootDir, 'server/dist'));
@@ -314,19 +318,19 @@ async function main() {
 
     // 5a. Rebuild server/node_modules/better-sqlite3 (the copy the runtime actually loads).
     const rebuildServerResult = run(
-      `npx @electron/rebuild -f -w better-sqlite3 -v ${electronVersion}`,
+      `npx @electron/rebuild -f -w better-sqlite3 -v ${electronVersion} --arch ${arch} --platform ${platform}`,
       { cwd: path.resolve(rootDir, 'server') }
     );
     checkSuccess(rebuildServerResult, 'Native rebuild (server/node_modules for Electron)');
 
     // 5b. Also rebuild root node_modules better-sqlite3 (consistency; required by Step 6 packaging if it picks root copy).
     const rebuildRootResult = run(
-      `npx @electron/rebuild -f -w better-sqlite3 -v ${electronVersion}`,
+      `npx @electron/rebuild -f -w better-sqlite3 -v ${electronVersion} --arch ${arch} --platform ${platform}`,
       { cwd: rootDir }
     );
     checkSuccess(rebuildRootResult, 'Native rebuild (root node_modules for Electron)');
 
-    // Verify better-sqlite3 .node exists in BOTH locations and sanity-check ABI via Electron itself.
+    // Verify both rebuilds. The packaged files are architecture-checked below.
     const serverNativePath = path.resolve(rootDir, 'server/node_modules/better-sqlite3/build/Release/better_sqlite3.node');
     const rootNativePath = path.resolve(rootDir, 'node_modules/better-sqlite3/build/Release/better_sqlite3.node');
     if (!fs.existsSync(serverNativePath)) {
@@ -393,6 +397,7 @@ async function main() {
     if (platform === 'win32') {
       logStep('Step 8: Verify extraResources (tray icons)');
       const unpackedResourcesDir = path.resolve(outputDir, 'win-unpacked', 'resources');
+      require('./kb-native.cjs').verify(unpackedResourcesDir, platform, arch);
       if (fs.existsSync(unpackedResourcesDir)) {
         const iconPath = path.resolve(unpackedResourcesDir, 'build/tray-icon.ico');
         if (fs.existsSync(iconPath)) {

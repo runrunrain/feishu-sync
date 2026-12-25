@@ -20,6 +20,10 @@ export async function bundleMcp(outfile = mcpOutDefault) {
   return bundleReadOnlyMcp(mcpEntry, outfile);
 }
 
+export async function bundleToolWorker(outfile = path.join(serverRoot, 'dist', 'mcp', 'kb-tool-worker.cjs')) {
+  return bundleReadOnlyMcp(path.join(serverRoot, 'src', 'mcp', 'kb-tool-worker.ts'), outfile);
+}
+
 export const gatewayOutDefault = path.join(serverRoot, 'dist', 'mcp', 'kb-mcp-gateway.cjs');
 export async function bundleGateway(outfile = gatewayOutDefault) {
   return bundleReadOnlyMcp(path.join(serverRoot, 'src', 'mcp', 'kb-mcp-gateway.ts'), outfile);

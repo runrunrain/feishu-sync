@@ -46,7 +46,9 @@ npm run desktop:dist:mac:arm64
 npm run desktop:dist:mac:x64
 ```
 
-`server:build` 同时执行 `server/scripts/build-agent-assets.mjs`：复制 `prompts/`、`roles/`、`pi-extension/`、`claude-bridge.cjs`、`patches/`、`cli/skills/` 与 `agent/skills/knowledge-build/`（缺失时 `pi-amagi` 构建拒绝启动），生成 `share-render.cjs`，用 esbuild 打包 4 个零原生依赖单文件 CJS（`kb-mcp.cjs`、`kb-mcp-gateway.cjs`、`kb-mcp-http-bridge.cjs` 配 `kb-mcp-wsl.cmd`、`feishu-sync-cli.cjs`），并装配内置 `amagi-pi` 快照至 `dist/agent/bundled-amagi`（`desktop:dist:*` 会拉取远端最新 `amagi-pi` 并回写 `server/bundled/amagi-pi/`；开发与 CI 不联网）。
+`server:build` 同时执行 `server/scripts/build-agent-assets.mjs`：复制 `prompts/`、`roles/`、`pi-extension/`、`claude-bridge.cjs`、`patches/`、`cli/skills/` 与 `agent/skills/knowledge-build/`（缺失时 `pi-amagi` 构建拒绝启动），生成 `share-render.cjs`，用 esbuild 打包 5 个零原生依赖单文件 CJS（`kb-mcp.cjs`、`kb-mcp-gateway.cjs`、`kb-tool-worker.cjs`、`kb-mcp-http-bridge.cjs` 配 `kb-mcp-wsl.cmd`、`feishu-sync-cli.cjs`），并装配内置 `amagi-pi` 快照至 `dist/agent/bundled-amagi`（`desktop:dist:*` 会拉取远端最新 `amagi-pi` 并回写 `server/bundled/amagi-pi/`；开发与 CI 不联网）。
+
+桌面打包需要 Rust 工具链。打包前核对 `native/kb-mcp/tools.json`，工具契约变动后运行 `npm run kb:mcp:catalog`。桌面本机 HTTP 保持 20 个工具，Rust 直接执行原始库查询，完整标准库、聚合检索和特殊工作簿按需启动兼容进程，保留原网关回退。独立 Rust stdio 和回环 HTTP 默认提供 4 个标准库工具，显式传入 `--raw-catalog` 后再提供 10 个原始库工具。仅允许 `--index` 在数据根写入可丢弃的 `kb-search-index.bin` 派生索引。用隔离的数据根执行 `npm run kb:mcp:test` 与 `npm run kb:rust:test`。详见 [Rust MCP 部署](docs/rust-mcp.md)。
 
 **正式知识库回填（独立脚本，不走 GUI）**：
 

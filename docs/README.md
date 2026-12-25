@@ -22,6 +22,8 @@
 | [build-operations.md](./build-operations.md) | 构建运行态目录、观测、度量与 `build-metrics-report`、失败码处置、进程对账、内置 amagi bundle |
 | [claude-runtime.md](./claude-runtime.md) | Claude Code 运行时后端：配置、就绪码、权限映射、与 pi 的差异 |
 | [kb-retrieval.md](./kb-retrieval.md) | 标准库检索子系统：索引、排序、查询门面、限流与降级 |
+| [rust-mcp.md](./rust-mcp.md) | 桌面和独立 Rust MCP 的工具集、安装、生命周期与回退 |
+| [design/rust-retrieval.md](./design/rust-retrieval.md) | Rust 迁移范围、合成基准与平台验证记录 |
 | [kb-lan-mcp.md](./kb-lan-mcp.md) | 局域网只读 MCP：启用、令牌、工具、客户端接入与排查 |
 | [kb-evaluation.md](./kb-evaluation.md) | 检索评测方法与 `kb-eval` 脚本 |
 | [cli-reference.md](./cli-reference.md) | CLI 命令全表、风险级、退出码与启用方式 |

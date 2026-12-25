@@ -268,7 +268,7 @@ describe('A2 守卫接缝（真实运行时 dispatch-guard 语义经扩展 tool_
     const scope = input.scope;
     expect(scope.shell).toBe('deny');
     expect('advisor' in scope).toBe(false);
-    expect('lsp' in scope).toBe(false);
+    expect(scope.lsp).toEqual([]);
     expect('codemode' in scope).toBe(false);
     // 写面：报告目录内条目保留 + 报告根补齐（'**' 被移除）
     expect(scope.write).toEqual(['agent-outputs/**', 'agent-outputs/report.md']);
@@ -784,7 +784,7 @@ export default function (pi) {
       expect(args.scope.mcp).toEqual(['kb_read_material', 'kb_submit_draft']);
       expect(args.scope.deny).toEqual([...GUARD_CONFIG.forbiddenZones].sort());
       expect('advisor' in args.scope).toBe(false);
-      expect('lsp' in args.scope).toBe(false);
+      expect(args.scope.lsp).toEqual([]);
       expect(args.workspace).toEqual({ cwd: workDir, mode: 'existing' });
       expect('profile' in args).toBe(false);
       expect(args.model).toBe('zhipuai/glm-5.3-flash');

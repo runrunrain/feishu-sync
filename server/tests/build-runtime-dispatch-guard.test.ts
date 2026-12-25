@@ -140,7 +140,7 @@ describe('guardTaskSubmit', () => {
     expect(scope.write).toEqual(['agent-outputs/**', 'agent-outputs/report.md'].sort());
     expect(scope.mcp).toEqual(['kb_read_sources', 'kb_submit_draft', 'kb_submit_review']);
     expect(scope.deny).toEqual(config.forbiddenZones.slice().sort()); // 覆写：模型自加 deny 被替换
-    expect(scope.lsp).toBeUndefined();
+    expect(scope.lsp).toEqual([]);
     expect(scope.advisor).toBeUndefined();
     const workspace = result.args.workspace as Record<string, unknown>;
     expect(workspace).toEqual({ cwd: WORK_DIR, mode: 'existing' });

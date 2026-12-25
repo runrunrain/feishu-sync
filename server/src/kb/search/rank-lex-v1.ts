@@ -19,9 +19,8 @@ function contains(doc: KbIndexDoc, term: string): boolean {
   return doc.normAll.includes(term) || Object.values(doc.meta).some((v) => v.includes(term));
 }
 /** Pure synchronous core. Corpus df is computed before path/tag filtering. */
-export function rankLexV1(index: KbIndex, query: string): RankResult {
+export function rankLexV1(index: KbIndex, query: string, postings = new Map<string, Set<number>>()): RankResult {
   const parsed = parseQuery(query);
-  const postings = new Map<string, Set<number>>();
   const df = (term: string) => {
     let hits = postings.get(term);
     if (!hits) { hits = new Set<number>(); index.docs.forEach((doc, i) => { if (contains(doc, term)) hits!.add(i); }); postings.set(term, hits); }

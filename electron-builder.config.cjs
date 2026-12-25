@@ -118,6 +118,7 @@ module.exports = {
     "server/**",
   ],
   extraResources: [
+    ...require("./scripts/kb-native.cjs").resources(targetPlatform, targetArch),
     {
       from: path.resolve(__dirname, "build"),
       to: "build",

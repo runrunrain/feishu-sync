@@ -34,10 +34,10 @@
 
 ## MCP 20 工具与检索的关系
 
-`server/src/mcp/kb-mcp-tools.ts` 是 stdio 与 LAN 共用的唯一工具契约（`registerKbTools` 同一注册）：
+`server/src/mcp/kb-mcp-tools.ts` 定义桌面本机 HTTP、Node stdio 和 LAN 的 20 个工具。Rust 服务内置从该契约生成的 `native/kb-mcp/tools.json`。桌面版发现工具时无需启动兼容进程。纯 Rust 服务另有 4 个 `published_*` 工具，可显式开启同一契约中的 10 个原始库工具。详见 [Rust MCP 部署](rust-mcp.md)。
 
 - **标准库 9**：`search_knowledge`、`grep_knowledge`、`get_outline`、`get_knowledge`、`get_knowledge_bundle`、`list_knowledge`、`get_object`、`compare_knowledge`、`get_release_info`——内部直调 `KbQueryService` 同一方法。
-- **原始库 10**：`raw_list`、`raw_search`、`raw_read`、`raw_list_sheets`、`raw_search_sheet`、`raw_read_sheet`、`raw_list_images`、`raw_search_images`、`raw_read_image`、`raw_links`——内部走 `RawQueryService`。
+- **原始库 10**：`raw_list`、`raw_search`、`raw_read`、`raw_list_sheets`、`raw_search_sheet`、`raw_read_sheet`、`raw_list_images`、`raw_search_images`、`raw_read_image`、`raw_links`——桌面本机由 Rust 直接读取，必要时由兼容进程处理特殊工作簿。Node 与 LAN 使用 `RawQueryService`。
 - **聚合 1**：`search_all_knowledge` 同时检索两类来源，任一来源失败仍返回另一来源。
 
 内置 Agent 工具 `kb_search`/`kb_grep`/`kb_read`（`server/src/agent/tool-specs.ts`）经 `AgentToolService` 同样调 `getKbQueryService(outputRoot)`——UI、Agent、stdio MCP、LAN MCP 四入口同一门面，保证结果一致（`kb-search.ts` 模块头契约）。
@@ -76,3 +76,7 @@
 - [security-model.md](security-model.md)：MCP 只读围栏、令牌与审计。
 - [troubleshooting.md](troubleshooting.md)：检索相关故障速查。
 - [data-contract.md](data-contract.md)：release/manifest 与标准头契约。
+
+## 可选 Rust 扫描器
+
+完整标准库检索中的字面量与排序候选扫描默认使用 TypeScript。开发环境可通过绝对路径 `FEISHU_KB_SCAN_BIN` 指定可信的本地扫描器，复用标准库索引执行字面量行匹配和 lex-v1 精确候选筛选。构建命令、回退条件和实测数据见 [Rust 分阶段迁移计划](design/rust-retrieval.md)。

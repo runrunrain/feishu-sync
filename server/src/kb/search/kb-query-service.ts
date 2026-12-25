@@ -9,6 +9,7 @@ import { l1SearchDocs } from '../kb-search.js';
 import { buildKbIndex, type BuildIndexOptions } from './kb-index.js';
 import type { KbIndex, KbIndexDoc } from './index-types.js';
 import { KbIndexCache } from './kb-index-cache.js';
+import { nativeLines, nativePostings } from './native-scan.js';
 import { rankLexV1 } from './rank-lex-v1.js';
 import { makeSnippet, type SnippetHit } from './snippet.js';
 import { grepDocs, type GrepMatch } from './grep.js';
@@ -861,6 +862,7 @@ export class KbQueryService {
       try { browseView = this.knowledgeView(release); } catch { /* Text remains readable; no state is asserted. */ }
     }
     const ranker = process.env.FEISHU_KB_RANKER === 'l1' ? 'l1' : 'lex-v1';
+    let unmatchedUnits: string[];
     let query = parsed, results: Array<() => SearchResultHit>;
     const selected = (doc: KbIndexDoc) => matchesPrefix(doc.path, pathPrefix) && tags.every((t) => doc.tags.includes(t));
     // 对象感知模式：文档需有通过过滤的对象才可入结果（A案 §8.1 operational /
@@ -889,6 +891,7 @@ export class KbQueryService {
     }
     if (ranker === 'l1') {
       const docs = index.docs.filter(selected);
+      unmatchedUnits = query.units.filter((unit) => !docs.some((doc) => doc.normAll.includes(unit) || Object.values(doc.meta).some((v) => v.includes(unit))));
       // L1's historical 50-result cap must not truncate the facade's pagination.
       const l1 = l1SearchDocs(docs.map((d) => ({ ...d, headings: d.sections.map((s) => s.headingPath) })), params.query, Number.MAX_SAFE_INTEGER,
         (d) => index.docs[index.byPath.get(d.path)!].lines.join('\n'), true);
@@ -898,8 +901,11 @@ export class KbQueryService {
         return () => this.knowledgeAwareL1Hit(hit, knowledgeState, index, maxSnippets, query);
       });
     } else {
-      const ranked = rankLexV1(index, params.query); query = ranked.query;
+      const postings = process.env.FEISHU_KB_SCAN_BIN ? await nativePostings(index, parsed.units) : undefined;
+      const ranked = rankLexV1(index, params.query, postings); query = ranked.query;
       const pool = ranked.ranked.filter((r) => selected(r.doc));
+      // Exact matches already reflect the path/tag filter, before object eligibility.
+      unmatchedUnits = query.units.filter((unit) => !pool.some((r) => r.matchedUnits.includes(unit)));
       results = (knowledge ? pool.filter((r) => knowledge.docQualifying.has(r.doc.path)) : pool).map((r) => {
         if (!knowledge) {
           let hit: SearchResultHit | undefined;
@@ -922,8 +928,6 @@ export class KbQueryService {
         };
       });
     }
-    const selectedDocs = index.docs.filter(selected);
-    const unmatchedUnits = query.units.filter((unit) => !selectedDocs.some((doc) => doc.normAll.includes(unit) || Object.values(doc.meta).some((v) => v.includes(unit))));
     if (knowledgeActive && !view) {
       // A案 §8.1：旧 schema 内容标 legacy-unclassified；operational 不把未分类当已批准，不自动退回
       if (usage === 'operational' || types !== undefined || businessStatuses !== undefined || reviewStatuses !== undefined || domainIds !== undefined) {
@@ -987,7 +991,9 @@ export class KbQueryService {
     const maxMatches = int(params.maxMatches, 100, 1, 500, 'maxMatches'), mode = params.mode ?? 'literal';
     const caseSensitive = bool(params.caseSensitive, false, 'caseSensitive'), budget = this.budget(params, 12000);
     const { release, index, offset, next } = await this.begin('grep', params, { pattern: params.pattern, mode, caseSensitive, pathPrefix, context, maxMatches, budget });
-    const scan = grepDocs(index.docs, { ...params, mode, caseSensitive, pathPrefix, context });
+    const candidates = process.env.FEISHU_KB_SCAN_BIN && mode === 'literal' && !caseSensitive
+      ? await nativeLines(index, params.pattern) : undefined;
+    const scan = grepDocs(index.docs, { ...params, mode, caseSensitive, pathPrefix, context }, {}, candidates);
     const base = { releaseId: release.releaseId, mode,
       ...(mode === 'literal' && /[[\]()*+?{}|^$\\]/.test(params.pattern) ? { hint: '当前按字面量查询；若要使用正则表达式，请显式传入 mode: "regex"。' } : {}),
       totalMatches: scan.entries.length, totalFiles: new Set(scan.entries.map((e) => e.path)).size,

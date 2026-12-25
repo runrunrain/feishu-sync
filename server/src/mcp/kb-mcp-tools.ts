@@ -1,6 +1,6 @@
 /** Shared read-only MCP v2 contract. stdio and LAN transports register exactly this tool set. */
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolRequest, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -184,13 +184,26 @@ export function kbMcpError(error: unknown, maxChars = 20000) {
 
 /** Keeps notices outside the query engine. One state object per stdio process / LAN session. */
 export function registerKbTools(server: Server, queryService: KbQueryService, sessionState: KbMcpSessionState, raw?: RawQueryService, options?: { currentSourceRoot?: string }): void {
-  const tools = (raw ? [...KB_MCP_TOOLS, ...RAW_MCP_TOOLS, SEARCH_ALL_MCP_TOOL] : KB_MCP_TOOLS).map(withOutputSchema);
+  const { tools, call } = createKbDispatcher(queryService, raw, options);
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+  server.setRequestHandler(CallToolRequestSchema, (request) =>
+    call(request, sessionState, server.getClientVersion()?.name ?? ''));
+}
+
+// The Rust binary embeds this exact contract for discovery without a JS process.
+// Regenerate with npm run kb:mcp:catalog when descriptions or schemas change.
+export function kbMcpTools(includeRaw: boolean) {
+  return (includeRaw ? [...KB_MCP_TOOLS, ...RAW_MCP_TOOLS, SEARCH_ALL_MCP_TOOL] : KB_MCP_TOOLS).map(withOutputSchema);
+}
+
+/** Both transports share validation, output schemas, release notices and client budgets. */
+export function createKbDispatcher(queryService: KbQueryService, raw?: RawQueryService, options?: { currentSourceRoot?: string }) {
+  const tools = kbMcpTools(Boolean(raw));
   // A案 §8.3：当前源根注入（调用方显式传入优先；否则按应用 config 有界推导）
   const currentSourceRoot = options?.currentSourceRoot ?? resolveEvidenceSourceRoot(queryService.kbRoot);
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  const call = async (request: CallToolRequest, sessionState: KbMcpSessionState, client: string) => {
     const tool = tools.find((item) => item.name === request.params.name);
-    const clientName = server.getClientVersion()?.name.toLowerCase() ?? '';
+    const clientName = client.toLowerCase();
     // Pi truncates around 20KB. JSON fallbacks and structured content both count:
     // individual pages use 2800 chars; combined search also checks serialized bytes.
     // Apply per session without cloning the shared index/service in LAN mode.
@@ -288,5 +301,6 @@ export function registerKbTools(server: Server, queryService: KbQueryService, se
       if (following) sessionState.lastServedCurrent = page.releaseId;
       return response;
     } catch (error) { return kbMcpError(error, clientMax); }
-  });
+  };
+  return { tools, call };
 }

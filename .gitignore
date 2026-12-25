@@ -65,3 +65,5 @@ review/
 
 # 子 Agent / 编排工作流的过程产物（一次性）；需长期保留的精选记录用 git add -f 并在 docs 中引用
 agent-outputs/
+/native/kb-scan/target/
+/native/kb-mcp/target/

@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": false,
+    "rootDir": ".",
+    "noEmit": true,
+    "allowJs": true
+  },
+  "include": [
+    "scripts/kb-mcp-*.ts",
+    "scripts/kb-native-bench.ts",
+    "tests/kb-rust-*.test.ts",
+    "tests/kb-native-scan.test.ts"
+  ]
+}

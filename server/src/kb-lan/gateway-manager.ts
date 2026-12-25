@@ -164,7 +164,7 @@ export class KbLanGatewayManager {
     if (!fs.existsSync(this.artifact())) { this.failure('artifact_missing'); return; }
     const env: NodeJS.ProcessEnv = { KB_LAN_TOKEN_SHA256: this.tokens.digests().join(',') };
     if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = '1';
-    for (const key of ['KB_MCP_MAX_CHARS', 'FEISHU_KB_RANKER']) if (process.env[key]) env[key] = process.env[key];
+    for (const key of ['KB_MCP_MAX_CHARS', 'FEISHU_KB_RANKER', 'FEISHU_KB_SCAN_BIN']) if (process.env[key]) env[key] = process.env[key];
     this.state = 'starting'; this.lastError = null;
     this.heartbeat = new HeartbeatDeadline(this.now(), this.timing.tickMs, this.timing.heartbeatMs, this.timing.driftMs);
     let child: ChildProcess;

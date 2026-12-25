@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bundleMcp, bundleGateway, bundleWslBridge } from './lib/mcp-bundle.mjs';
+import { bundleMcp, bundleToolWorker, bundleGateway, bundleWslBridge } from './lib/mcp-bundle.mjs';
 import { bundleCli } from './lib/cli-bundle.mjs';
 import { bundleAmagi } from './lib/bundled-amagi.mjs';
 import './build-share-render.mjs';
@@ -78,6 +78,7 @@ if (fs.existsSync(skillsSrc)) {
 const { outfile, size } = await bundleMcp();
 console.info(`[build-agent-assets] bundled ${path.basename(outfile)} (${(size / 1024).toFixed(1)} KB)`);
 
+await bundleToolWorker();
 const gateway = await bundleGateway();
 console.info(`[build-agent-assets] bundled ${path.basename(gateway.outfile)} (${(gateway.size / 1024).toFixed(1)} KB)`);
 
