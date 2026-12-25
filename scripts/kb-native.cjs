@@ -143,7 +143,8 @@ function verify(dir, platform, arch) {
   for (const file of [...executables, sqlite]) {
     fs.accessSync(file, file === sqlite ? fs.constants.R_OK : fs.constants.X_OK);
     if (platform === 'darwin') {
-      execFileSync('lipo', ['-verify_arch', arch === 'x64' ? 'x86_64' : 'arm64', file]);
+      // Apple lipo consumes all trailing arguments as architectures.
+      execFileSync('lipo', [file, '-verify_arch', arch === 'x64' ? 'x86_64' : 'arm64']);
       execFileSync('codesign', ['--verify', '--strict', file]);
     } else {
       const image = fs.readFileSync(file);
