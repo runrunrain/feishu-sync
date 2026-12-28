@@ -31,6 +31,7 @@ import type { DesktopPlatformCapabilities, DesktopUpdateState } from '../types';
 
 // 构建时由 vite 注入（package.json version）；桌面端优先使用 Electron 返回的真实版本。
 declare const __APP_VERSION__: string;
+declare const __APP_CHANGES__: string;
 
 /**
  * 检查桌面更新 API 是否可用。
@@ -57,6 +58,26 @@ function formatBytes(bytes: number): string {
   const mb = bytes / (1024 * 1024);
   if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
   return `${mb.toFixed(1)} MB`;
+}
+
+function VersionChanges({ version }: { version: string }) {
+  const notes = version === __APP_VERSION__ ? __APP_CHANGES__ : '';
+  return (
+    <details className="rounded-md border border-line px-3 py-2 text-sm text-ink-soft">
+      <summary className="cursor-pointer font-medium text-ink">查看变更内容 · v{version}</summary>
+      <div className="mt-2 max-h-64 overflow-y-auto space-y-2 text-xs leading-5 break-words">
+        {notes ? notes.split(/\r?\n\r?\n/).map((block, index) => {
+          if (block.startsWith('### ')) return <h3 key={index} className="font-medium text-seal">{block.slice(4)}</h3>;
+          if (!block.startsWith('- ')) return <p key={index}>{block}</p>;
+          return (
+            <ul key={index} className="list-disc pl-5 space-y-1">
+              {block.slice(2).split(/\r?\n- /).map((item, i) => <li key={i}>{item}</li>)}
+            </ul>
+          );
+        }) : '该版本暂无变更说明。'}
+      </div>
+    </details>
+  );
 }
 
 export function AppUpdateCard() {
@@ -231,8 +252,8 @@ export function AppUpdateCard() {
               <span className="ml-2 text-ink-faint">（当前 {displayVersion}）</span>
             </p>
             {updateState?.updateInfo?.releaseNotes && (
-              <p className="leading-5 line-clamp-4 whitespace-pre-wrap">
-                {updateState.updateInfo.releaseNotes.slice(0, 400)}
+              <p className="leading-5 max-h-64 overflow-y-auto break-words whitespace-pre-wrap">
+                {updateState.updateInfo.releaseNotes}
               </p>
             )}
           </div>
@@ -344,6 +365,8 @@ export function AppUpdateCard() {
             上次检查：{new Date(updateState.lastCheckedAt).toLocaleString()}
           </p>
         )}
+
+        <VersionChanges version={displayVersion.slice(1)} />
 
         <div className="space-y-3 pt-3 border-t border-line">
           <Toggle
