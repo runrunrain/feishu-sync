@@ -59,8 +59,8 @@ async function local() {
 
 describe.runIf(process.env.KB_MCP_TEST === '1')('native MCP', () => {
   beforeAll(async () => {
-    const { bundleToolWorker, bundleGateway } = await import('../scripts/lib/mcp-bundle.mjs');
-    await Promise.all([bundleToolWorker(), bundleGateway()]);
+    const { bundleToolWorker, bundleGateway, bundleWslBridge } = await import('../scripts/lib/mcp-bundle.mjs');
+    await Promise.all([bundleToolWorker(), bundleGateway(), bundleWslBridge()]);
   });
   beforeEach(() => {
     home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rust mcp ')));
@@ -129,6 +129,20 @@ describe.runIf(process.env.KB_MCP_TEST === '1')('native MCP', () => {
     },
     15000,
   );
+
+  it('records managed root changes and restarts the native listener', async () => {
+    const info = await local();
+    root = path.join(home, 'replacement');
+    publish('r2');
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ standardKb: { outputRoot: root } }));
+    await vi.waitFor(() => {
+      const log = fs.readFileSync(path.join(home, 'diagnostics', 'local-mcp.jsonl'), 'utf8');
+      expect(JSON.parse(log.trim())).toMatchObject({ native: true, code: 40, reason: 'root_changed' });
+    }, { timeout: 5000 });
+    await vi.waitFor(async () => {
+      expect((await fetch(info.url, { method: 'HEAD' })).status).toBe(204);
+    }, { timeout: 6000 });
+  }, 20000);
 
   it('portable stdio reads only verified published Markdown and observes revocation', async () => {
     const c = client();
@@ -352,6 +366,61 @@ describe.runIf(process.env.KB_MCP_TEST === '1')('native MCP', () => {
     expect((await post(headers, '{}')).status).toBe(429);
   }, 15000);
 
+  it('recovers from SIGKILL, keeps fallback through a failed probe, then restores Rust', async () => {
+    const executable = path.join(home, path.basename(binary));
+    fs.copyFileSync(binary, executable);
+    vi.stubEnv('FEISHU_KB_MCP_BIN', executable);
+    const port = await freePort();
+    const managed = new LocalMcpService(home, () => root, port, {
+      restartMs: [1000, 3000, 10000], cooldownMs: 3000, healthyMs: 60000, pollMs: 100,
+    });
+    service = managed;
+    managed.start(() => {});
+    const url = managed.info().url;
+    const waitForEngine = async (engine: string | null) => {
+      await vi.waitFor(async () => {
+        expect(managed.info().available).toBe(true);
+        const head = await fetch(url, { method: 'HEAD' });
+        expect(head.status).toBe(204);
+        expect(head.headers.get('x-feishu-kb-engine')).toBe(engine);
+      }, { timeout: 8000 });
+    };
+    const events = () => fs.readFileSync(path.join(home, 'diagnostics', 'local-mcp.jsonl'), 'utf8')
+      .trim().split('\n').map(line => JSON.parse(line));
+    await waitForEngine('rust');
+    const bridged = client();
+    await bridged.connect(new StdioClientTransport({
+      command: process.execPath,
+      args: [path.resolve('dist/mcp/kb-mcp-http-bridge.cjs')],
+      env: { FEISHU_SYNC_HOME: home, FEISHU_SYNC_BRIDGE_HOME: home, FEISHU_SYNC_BRIDGE_PORT: String(port) },
+    }));
+    for (const ms of [1000, 3000, 10000, 0]) {
+      await waitForEngine('rust');
+      const owned = managed['child']!;
+      const stopped = once(owned, 'exit');
+      expect(owned.kill('SIGKILL')).toBe(true);
+      await stopped;
+      // Issue the request while the port is down. Do not recreate the SDK client.
+      expect((await bridged.listTools()).tools).toHaveLength(20);
+      expect(events().at(-1)).toMatchObject({ pid: owned.pid, native: true, wait: ms });
+    }
+    await waitForEngine(null);
+    const fallback = managed['child'];
+    fs.renameSync(executable, executable + '.offline');
+    await vi.waitFor(() => expect(events().some(e => e.reason === 'probe_failed')).toBe(true), { timeout: 5000 });
+    expect(managed['child']).toBe(fallback);
+    await waitForEngine(null);
+    fs.renameSync(executable + '.offline', executable);
+    await waitForEngine('rust');
+    expect(events().some(e => e.reason === 'probe_passed')).toBe(true);
+    expect((await bridged.listTools()).tools).toHaveLength(20);
+    const c = client();
+    await c.connect(new StreamableHTTPClientTransport(new URL(url), {
+      requestInit: { headers: managed.info().headers },
+    }));
+    expect((await c.listTools()).tools).toHaveLength(20);
+  }, 60000);
+
   it('falls back to the old gateway if a native executable fails to start', async () => {
     const invalid = path.join(home, 'bad.exe');
     fs.writeFileSync(invalid, 'invalid');
@@ -391,7 +460,14 @@ describe.runIf(process.env.KB_MCP_TEST === '1')('native MCP', () => {
       const entry = path.resolve('dist/mcp/kb-tool-worker.cjs');
       fs.writeFileSync(
         spy,
-        `require('node:fs').writeFileSync(${JSON.stringify(stamp)},'yes');require(${JSON.stringify(entry)})`,
+        `const fs = require('node:fs'), stamp = ${JSON.stringify(stamp)};
+         if (!fs.existsSync(stamp)) {
+           fs.writeFileSync(stamp, 'waiting');
+           const timer = setInterval(() => {
+             if (fs.existsSync(stamp + '.exit')) process.exit(1);
+           }, 20);
+           setTimeout(() => process.exit(1), 8000);
+         } else require(${JSON.stringify(entry)});`,
       );
       const child = spawn(
         binary,
@@ -444,6 +520,16 @@ describe.runIf(process.env.KB_MCP_TEST === '1')('native MCP', () => {
             (await c.callTool({ name: 'published_list', arguments: {} })).structuredContent,
           ).toMatchObject({ total: 2 });
         expect(fs.existsSync(stamp)).toBe(false);
+        if (runtime) {
+          const pending = c.callTool({ name: 'raw_read_sheet', arguments: { objToken: 'sheet', sheet: '数据' } });
+          await vi.waitFor(() => expect(fs.existsSync(stamp)).toBe(true), { timeout: 3000 });
+          const heads = await Promise.all(Array.from({ length: 32 }, () =>
+            fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(3000) })));
+          expect(heads.every(h => h.status === 204)).toBe(true);
+          await c.ping();
+          fs.writeFileSync(stamp + '.exit', '');
+          expect((await pending).isError).toBe(true);
+        }
         const result = await c.callTool({
           name: 'raw_read_sheet',
           arguments: { objToken: 'sheet', sheet: '数据' },

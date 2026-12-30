@@ -121,7 +121,8 @@ impl Engine {
         .await
         {
             Ok(Ok(value)) => value,
-            _ => failure("kb_busy"),
+            Err(_) => failure("kb_timeout"),
+            Ok(Err(_)) => failure("kb_busy"),
         }
     }
 
@@ -154,10 +155,7 @@ impl Engine {
             // disconnects or times out. Keep large workbook allocations serialized.
             let mut native = self.native.clone().lock_owned().await;
             let value = tokio::task::spawn_blocking(move || {
-                let result = native.query(&params, &args, max);
-                native.index.flush();
-                native.used = std::time::Instant::now();
-                result
+                native.isolated(|cache| cache.query(&params, &args, max))
             })
             .await?;
             match value {
@@ -178,6 +176,28 @@ impl Engine {
 }
 
 impl Native {
+    // Tokio mutexes do not poison on unwind. Discard potentially partial
+    // caches before the next request can acquire this same lock.
+    fn isolated(
+        &mut self,
+        query: impl FnOnce(&mut Self) -> ToolResult<Value>,
+    ) -> ToolResult<Value> {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = query(self);
+            self.index.flush();
+            result
+        }));
+        self.used = std::time::Instant::now();
+        outcome.unwrap_or_else(|_| {
+            self.index.reset();
+            self.books = workbook::Cache::default();
+            Err(ToolError::new(
+                "kb_query_failed",
+                "查询异常，已清空查询缓存，请重试。",
+            ))
+        })
+    }
+
     fn query(&mut self, params: &Value, args: &Value, max: usize) -> ToolResult<Value> {
         let name = params["name"].as_str().unwrap_or("");
         if name.starts_with("published_") {
@@ -293,4 +313,23 @@ fn validate(value: &Value, rule: &Value, field: &str) -> ToolResult<()> {
         return Err(fail());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+
+    #[test]
+    fn panic_does_not_break_the_next_query() {
+        let mut cache = Native {
+            root: PathBuf::new(),
+            raw: None,
+            index: index::Index::default(),
+            books: workbook::Cache::default(),
+            used: std::time::Instant::now(),
+        };
+        let failed = cache.isolated(|_| panic!("injected query failure"));
+        assert_eq!(failed.unwrap_err().detail["code"], "kb_query_failed");
+        assert_eq!(cache.isolated(|_| Ok(json!(42))).unwrap(), 42);
+    }
 }

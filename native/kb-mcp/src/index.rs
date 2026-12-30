@@ -136,6 +136,13 @@ impl Index {
         Ok(())
     }
 
+    pub fn reset(&mut self) {
+        *self = Self {
+            file: self.file.take(),
+            ..Self::default()
+        };
+    }
+
     pub fn release_hot(&mut self) {
         self.hot = HashMap::new();
         self.hot_bytes = 0;

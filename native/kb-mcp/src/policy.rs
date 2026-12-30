@@ -13,6 +13,15 @@ pub struct Policy {
 }
 const INSTANCE: &str = "x-feishu-sync-mcp-instance";
 
+// Managed HTTP only. Keep portable CLI exit semantics unchanged.
+#[derive(PartialEq)]
+pub enum Decision {
+    Allow,
+    RootChanged,
+    DesktopUnavailable,
+    Timeout,
+}
+
 impl Policy {
     async fn challenge(&self) -> Result<bool> {
         let file = self.home.join("run/kb-mcp-desktop.json");
@@ -45,7 +54,7 @@ impl Policy {
         Ok(res.status().is_success() && res.headers().get(INSTANCE).is_some_and(|v| v == id))
     }
 
-    pub async fn allowed(&self) -> Option<bool> {
+    pub async fn allowed(&self) -> Decision {
         let config: Value = match fs::read(self.home.join("config.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
             Err(e) if e.kind() == ErrorKind::NotFound => json!({}),
@@ -56,25 +65,28 @@ impl Policy {
                 .as_str()
                 .is_some_and(|v| !v.is_empty() && self.root != std::path::Path::new(v))
         {
-            return Some(false);
+            return Decision::RootChanged;
         }
         if config.is_object() && config.get("allowStandaloneKbMcp").is_none_or(|v| v == true) {
-            return Some(true);
+            return Decision::Allow;
         }
-        timeout(Duration::from_millis(2500), self.challenge())
-            .await
-            .ok()
-            .map(|r| r.unwrap_or(false))
+        match timeout(Duration::from_millis(2500), self.challenge()).await {
+            Ok(Ok(true)) => Decision::Allow,
+            Ok(_) => Decision::DesktopUnavailable,
+            Err(_) => Decision::Timeout,
+        }
     }
 
-    pub async fn monitor(&self) {
+    pub async fn monitor(&self) -> i32 {
         let mut misses = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             match self.allowed().await {
-                Some(true) => misses = 0,
-                None if misses < 2 => misses += 1,
-                _ => return,
+                Decision::Allow => misses = 0,
+                Decision::Timeout if misses < 2 => misses += 1,
+                Decision::RootChanged => return 40,
+                Decision::DesktopUnavailable => return 41,
+                Decision::Timeout => return 42,
             }
         }
     }

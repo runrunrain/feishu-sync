@@ -25,7 +25,7 @@ impl Pipe {
         if line.last() != Some(&b'\n') {
             return Err("invalid worker frame".into());
         }
-        Ok(serde_json::from_slice(&line)?)
+        Ok(tokio::task::spawn_blocking(move || serde_json::from_slice(&line)).await??)
     }
     async fn start() -> Result<(Self, Value)> {
         let mut command = Command::new(arg("--runtime")?);

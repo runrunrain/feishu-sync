@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createHttpGateway } from '../src/kb-lan/http-gateway.js';
@@ -96,12 +97,47 @@ describe('本机 HTTP MCP 桥接', () => {
     expect(f.gateway.metrics().sessions).toBe(1);
   });
 
+  it('监听中断后等待同端口恢复，并共享握手重放并发只读请求', async () => {
+    const f = await fixture();
+    f.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } } });
+    await f.waitFor(1);
+    const server = f.gateway.server;
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing port');
+    const stopped = once(server, 'close');
+    server.close();
+    server.closeAllConnections();
+    await stopped;
+    for (const id of [2, 3]) f.send({ jsonrpc: '2.0', id, method: 'tools/list', params: {} });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    server.listen(address.port, '127.0.0.1');
+    await once(server, 'listening');
+    for (const id of [2, 3]) expect((await f.waitFor(id)).result.tools[0].name).toBe('fixture_lookup');
+    expect(f.opened).toHaveLength(2);
+  });
+
+  it('初始化连接重置时恢复，未列入只读清单的请求不重放', async () => {
+    const f = await fixture();
+    const reset = new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+    const requests = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(reset);
+    try {
+      f.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } } });
+      expect((await f.waitFor(1)).result.serverInfo.name).toBe('feishu-sync-kb');
+      requests.mockClear().mockRejectedValueOnce(reset);
+      f.send({ jsonrpc: '2.0', id: 2, method: 'custom/action', params: {} });
+      expect((await f.waitFor(2)).error.message).toContain('ECONNRESET');
+      expect(requests).toHaveBeenCalledTimes(1);
+    } finally {
+      requests.mockRestore();
+    }
+  });
+
   it('令牌无效时返回明确错误，不泄露令牌', async () => {
     const wrong = 'fskb_' + 'b'.repeat(43);
     const f = await fixture(wrong);
     f.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } } });
     const result = await f.waitFor(1);
-    expect(result.error.message).toMatch(/本机 HTTP MCP 连接失败/);
+    expect(result.error.message).toMatch(/HTTP 401.*鉴权失败/);
     expect(f.text()).not.toContain(wrong);
     expect(f.gateway.metrics().sessions).toBe(0);
   });

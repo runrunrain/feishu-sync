@@ -71,18 +71,22 @@ async fn run() -> Result<()> {
     let root = arg("--kb-root")?;
     let http = env::args_os().any(|v| v == "--http");
     let check = policy::Policy { home, root, http };
-    if check.allowed().await != Some(true) {
+    if check.allowed().await != policy::Decision::Allow {
         return Err("desktop policy denied".into());
     }
     let engine = engine::Engine::new(&check)?;
-    tokio::select! {
-        result = async { if http {http::serve(engine).await} else {reader::serve(engine).await} } => result,
-        _ = check.monitor() => Ok(()),
-        _ = tokio::signal::ctrl_c() => Ok(()),
+    let reason = tokio::select! {
+        result = async { if http {http::serve(engine).await} else {reader::serve(engine).await} } => return result,
+        code = check.monitor() => code,
+        _ = tokio::signal::ctrl_c() => 43,
+    };
+    if http && env::var("KB_MCP_REPORT_EXIT").as_deref() == Ok("1") {
+        std::process::exit(reason);
     }
+    Ok(())
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     match env::args_os().nth(1).as_deref().and_then(|s| s.to_str()) {
         Some("--help" | "-h") => return println!("{HELP}"),

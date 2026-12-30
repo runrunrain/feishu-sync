@@ -33,6 +33,7 @@ struct Gateway {
     registry: Mutex<Registry>,
     engine: engine::Engine,
     slots: Semaphore,
+    encoders: Arc<Semaphore>,
 }
 
 fn reply(code: u16, value: Value) -> Response {
@@ -238,7 +239,20 @@ async fn handler(State(g): State<Arc<Gateway>>, req: Request) -> Response {
             {
                 return reject(404, "session_not_found");
             }
-            g.engine.call(params, &mut state, &session.client).await
+            let result = g.engine.call(params, &mut state, &session.client).await;
+            drop(state);
+            let id = id.clone();
+            // Keep large image payloads off the HTTP runtime. A disconnected
+            // client's encoder still holds its permit until it actually exits.
+            let Ok(permit) = g.encoders.clone().acquire_owned().await else {
+                return reject(503, "kb_busy");
+            };
+            return tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                reply(200, success(&id, result))
+            })
+            .await
+            .unwrap_or_else(|_| reject(500, "kb_encoding_failed"));
         }
         _ => return reply(200, error(id, -32601, "method not found")),
     };
@@ -256,6 +270,8 @@ pub async fn serve(engine: engine::Engine) -> Result<()> {
         .ok_or("port")?
         .parse()?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let probe = port == 0 && env::var("KB_MCP_PROBE").as_deref() == Ok("1");
+    let address = listener.local_addr()?;
     let gateway = Arc::new(Gateway {
         digest,
         registry: Mutex::new(Registry {
@@ -265,6 +281,7 @@ pub async fn serve(engine: engine::Engine) -> Result<()> {
         }),
         engine,
         slots: Semaphore::new(33),
+        encoders: Arc::new(Semaphore::new(2)),
     });
     let app = Router::new()
         .route("/mcp", any(handler))
@@ -272,5 +289,31 @@ pub async fn serve(engine: engine::Engine) -> Result<()> {
     tokio::select! {
         result=axum::serve(listener,app)=>Ok(result?),
         _=gateway.engine.reap()=>Ok(()),
+        result = timeout(Duration::from_secs(3), check_listener(address, &gateway.digest)), if probe => {
+            result??;
+            // Reserved for successful self-probes. A normal early exit is not proof of health.
+            std::process::exit(44);
+        },
     }
+}
+
+// Verify HTTP on an OS-assigned loopback port before withdrawing the fallback.
+async fn check_listener(address: std::net::SocketAddr, digest: &str) -> Result<()> {
+    let stream = tokio::net::TcpStream::connect(address).await?;
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
+    tokio::spawn(conn);
+    let request = axum::http::Request::head("/mcp")
+        .header("host", address.to_string())
+        .body(http_body_util::Empty::<axum::body::Bytes>::new())?;
+    let response = sender.send_request(request).await?;
+    if response.status() != StatusCode::NO_CONTENT
+        || !response
+            .headers()
+            .get("x-feishu-kb-local")
+            .is_some_and(|v| v == digest)
+    {
+        return Err("listener probe failed".into());
+    }
+    Ok(())
 }

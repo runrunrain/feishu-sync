@@ -11,7 +11,7 @@ async function main(): Promise<void> {
   const bridge = await startHttpStdioBridge({
     url: new URL(`http://127.0.0.1:${port}/mcp`),
     token,
-    onError: () => console.error('[kb-mcp-bridge] 本机 HTTP MCP 连接失败，请检查 Feishu Sync 的本机服务。'),
+    onError: (message) => console.error('[kb-mcp-bridge]', message),
   });
   const close = () => { void bridge.close(); };
   process.once('SIGINT', close);
