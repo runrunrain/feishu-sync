@@ -98,6 +98,11 @@ describe('策划文档约束与文风提示词升级契约', () => {
     expect(style).toContain('按消费者');
     expect(style).toContain('前向引用');
     expect(style).toContain('优先级');
+    expect(style).toContain('任务寿命');
+    expect(style).toContain('并集／交集');
+    expect(style).toContain('最小干预');
+    expect(style).toContain('七类规则语义边界保护');
+    expect(style).toContain('伪结构化碎片');
     expect(style).not.toMatch(/待定项写成[「"]问题＋建议值[」"]/);
   });
 
@@ -145,6 +150,9 @@ describe('策划文档约束与文风提示词升级契约', () => {
     expect(review).toContain('前向引用');
     expect(review).toContain('关联下游调度分支');
     expect(review).toContain('仍留旧');
+    expect(review).toContain('修改收益评估');
+    expect(review).toContain('隐性失真拦截');
+    expect(review).toContain('偷换为“无需执行”');
   });
 
   it('RoleRegistry 成功加载三张角色卡，AppPluginStore 默认上下文与快照满足字节上限', () => {
@@ -168,6 +176,15 @@ describe('策划文档约束与文风提示词升级契约', () => {
       );
     }
     expect(Buffer.byteLength(JSON.stringify(plugins), 'utf-8')).toBeLessThanOrEqual(256 * 1024);
+
+    const discuss = plugins.find((p) => p.id === 'discuss-context');
+    const work = plugins.find((p) => p.id === 'work-context');
+    expect(discuss?.content).toContain('开场寒暄');
+    expect(discuss?.content).toContain('先后流水账');
+    expect(discuss?.content).toContain('分叉前提');
+    expect(discuss?.content).toContain('各选项代价');
+    expect(work?.content).toContain('汇报分寸');
+    expect(work?.content).toContain('已完成改动与产出路径');
 
     for (const scope of ['discuss', 'work', 'build'] as const) {
       const snap = store.snapshot(scope, { includeNative: false });
