@@ -2,12 +2,12 @@
   "schemaVersion": 1,
   "bundlerVersion": 3,
   "package": "amagi-pi",
-  "version": "2.30.0",
-  "sourceHash": "526c754aacb7abed24b1dc684fb2c42ea61e89bb91ece0e584853f0636e036c6",
-  "sourceCommit": "ee2e1570d0a5050cef4720d0147225c9e1fc89a5",
-  "contentHash": "8f28edb27ec2fa864ed9c5e132b34421edbf09d807f8efbc51c16682a68e7cbf",
-  "files": 552,
-  "bytes": 34372080,
-  "archiveSha256": "3f83ecd78d630beb9e549f0133db3e8e7c15eee59ca5daae5fcd0ac08fe3f310",
-  "archiveBytes": 7888087
+  "version": "2.32.1",
+  "sourceHash": "09e4d8b70efe71b43b1cb3e867b270d3bf29deac2009e4f4c6315d189e0b8bb0",
+  "sourceCommit": "9608138e0db8a86c3654c87cda2a6a36c15134d9",
+  "contentHash": "1875b2458e1616d025d64b72b6ab387ad63f73b938863868886298b9cf4f3cdc",
+  "files": 553,
+  "bytes": 34384752,
+  "archiveSha256": "0f6082d61e26fdadad7a8234d2eb592259d9b1603a3e45f67f7fa9ed8925dbd8",
+  "archiveBytes": 7894495
 }

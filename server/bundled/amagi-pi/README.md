@@ -12,7 +12,7 @@ lower than the checked-in manifest (no downgrades). On failure it degrades to a 
 `AMAGI_PI_REQUIRE_LATEST=1` fails the build. Other builds (`npm run server:build`, CI
 tests) never touch the network: sibling checkout when present, else this frozen bundle.
 
-The manifest currently pins 2.22.0 (sourceCommit 9b155e0e). The 2.21.36 bundle was the
+The manifest currently pins 2.32.1 (sourceCommit 9608138e). The 2.21.36 bundle was the
 last to require the app's reviewed background-continuation and queued-shutdown patch;
 2.22.0 ships the equivalent fixes upstream (`shouldAutoContinue` in task-background.ts,
 `cleanupChildrenOnShutdown` in task-run.ts) and carries no `localPatchSha256`.
